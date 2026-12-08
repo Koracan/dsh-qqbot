@@ -13,28 +13,38 @@ import { QqInputRegistry, inputOriginTtlMs } from '../transport/qq-input-origin.
 import { parseStreamFrame } from '../transport/events.ts';
 import { ReplyLimiter } from '../transport/reply-limiter.ts';
 import { cacheMsgId, cacheEventId } from '../transport/msgid-cache.ts';
-import { resolveReplyTarget, sendResolvedMarkdown } from '../transport/reply-target.ts';
+import { resolveReplyTarget, sendResolvedMarkdown, sendWithPassiveFallback } from '../transport/reply-target.ts';
+import { ProactiveQuota } from '../transport/proactive-quota.ts';
 import type { ToolsRegistryLike } from '../transport/tool-presenter.ts';
 import type { QQBotSender } from '../transport/outbound-buffer.ts';
 import { QuestionChannel } from '../features/question-channel.ts';
 import { ApprovalChannel, type ApprovalChannelContext } from '../features/approval-channel.ts';
+import { createReplyPolicy } from '../features/reply-policy.ts';
+import { conversationKey } from '../features/conversation-buffer.ts';
 import { decodeButtonData } from '../features/button-utils.ts';
 import { buildUserAgent } from '../shared/index.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import type { ChatScope, Logger } from '../types.ts';
 import { AccountAccessService } from '../runtime/account-service.ts';
-import { createAccountRpcHandler } from '../runtime/account-routes.ts';
-import { createConfigRpcHandler } from '../runtime/config-routes.ts';
-import { createModelOptionsProvider } from '../runtime/model-options.ts';
-import { registerPluginRpc } from '../rpc-carrier.ts';
-import { ACCOUNT_RPC_ENDPOINT, CONFIG_RPC_ENDPOINT } from '../shared/rpc-protocol.ts';
+import { registerAccountRoutes } from '../runtime/account-routes.ts';
 import { describeCommands } from '../commands/index.ts';
+import type { QQBotServiceImpl } from '../service/qqbot-service.ts';
+import type { MediaSenderLike } from '../media/send-media.ts';
 import { setupMiddlewares } from './middleware-setup.ts';
 import { startMediaCleanup } from '../media/media-cleaner.ts';
-import type { ConnectionStatus } from './connection-status.ts';
-import { ensureVisionInputModal, registerDescribeImageTool } from '../media/vision-tool.ts';
-import { registerSendFileTool, type MediaSenderLike } from '../media/send-file-tool.ts';
+import { ensureVisionInputModal } from '../media/vision-tool.ts';
 import { DeliverablesDeliverer } from '../transport/deliverables.ts';
+
+/**
+ * 尽力读取宿主服务（缺失时返回 undefined，不阻断启动）。
+ */
+function tryGetService<T>(ctx: Context, name: string): T | undefined {
+  try {
+    return ctx.get(name) as T | undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * interaction 统一分发器：按 button_data 的顶层 `t` 判别字段，路由到对应
@@ -56,21 +66,12 @@ export async function bootstrapGateway(
   agents: DshAgentRegistry,
   config: ImQQBotConfig,
   logger: Logger,
-  /** 连接状态持有者：由 fiber 创建并同时交给 bind 端点回显 */
-  connection?: ConnectionStatus,
+  service: QQBotServiceImpl,
 ): Promise<void> {
   const manager = new SessionManager(ctx, agents, config, logger);
 
   manager.accountAccess = new AccountAccessService(config, logger);
-  // 配置端点：配置读写 + 配置页候选数据（命令清单、模型/预设）
-  registerPluginRpc(ctx, CONFIG_RPC_ENDPOINT, createConfigRpcHandler(logger, {
-    currentConfig: () => config as unknown as Record<string, unknown>,
-    boundAppId: () => config.appId || null,
-    commands: () => describeCommands({ manager, config, logger }),
-    modelOptions: createModelOptionsProvider(ctx, logger),
-  }));
-  // 访问控制端点：配对码与名单
-  registerPluginRpc(ctx, ACCOUNT_RPC_ENDPOINT, createAccountRpcHandler(manager.accountAccess));
+  registerAccountRoutes(ctx, manager.accountAccess, () => describeCommands({manager, config, logger}));
   // ── 回合归属：入站登记 + 回合跟踪，出站/提问/审批/发文件共享同一投递目标解析 ──
   const qqInputs = new QqInputRegistry({ ttlMs: inputOriginTtlMs(config.processingTimeoutMs) });
   const turnTracker = createTurnTracker(manager, config, logger, qqInputs);
@@ -88,13 +89,12 @@ export async function bootstrapGateway(
   } as ConstructorParameters<typeof QQBot>[0]);
   logger.info(`QQBot SDK initialized (UA: ${userAgent})`);
 
-  // 状态迁移轨迹：排障时从日志即可还原断线/恢复时间线（设置页展示的连接详情见 connection-status.ts）
-  bot.on('connection', (state, previous) => {
-    logger.info(`gateway connection: ${previous} → ${state}`);
-  });
-
   // ── 中间件链 ──
   setupMiddlewares(bot, config, manager, logger);
+
+  // ── 回复策略（粒度 + 会话累积缓冲 + 本地打分器） ──
+  const policy = createReplyPolicy(config, logger);
+  logger.info(`im-qqbot: 回复粒度 = ${policy.mode}`);
 
   // ── 入站：经过中间件链后的消息交给 dsh agent ──
   bot.on('message', async (mCtx: MiddlewareContext) => {
@@ -104,7 +104,7 @@ export async function bootstrapGateway(
     if (config.debug) {
       logger.debug(`← message (post-middleware): ${JSON.stringify(msg, null, 2).slice(0, 500)}`);
     }
-    await handleInbound(mCtx, manager, config, logger, qqInputs);
+    await handleInbound(mCtx, manager, config, logger, policy, qqInputs);
   });
 
   // ── 出站：dsh session/event → QQ 消息 ──
@@ -117,10 +117,24 @@ export async function bootstrapGateway(
   }
 
   // 发送适配器：将 QQBot 实例适配为 QQBotSender（openStream 参数形态不同）。
-  // sendMarkdown 统一做被动回复限额管控：同一 msgId 超限/过期时降级主动推送。
+  // sendMarkdown 统一做被动回复限额管控：同一 msgId 超限/过期时降级主动推送；
+  // 平台仍拒绝（msg_id 过期等）时再降级一次主动推送重发，保证消息送达。
   const replyLimiter = new ReplyLimiter({ limit: 4 });
+  // 主动消息额度账本（QQ 开放平台：给同一个群每月 4 条）—— 被动回复超窗时的兜底很贵，
+  // 记账是为了不悄悄烧光配额、也不发注定失败的请求。
+  const proactiveQuota = new ProactiveQuota();
   const sender: QQBotSender = {
-    sendMarkdown: (target, content, opts) => sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), content, opts),
+    sendMarkdown: (target, content, opts) => {
+      const resolved = resolveReplyTarget(target, replyLimiter, true);
+      return sendResolvedMarkdown(bot, resolved, content, opts, logger, proactiveQuota).then((result) => {
+        // 记录机器人的发言：追问判定（回合状态）与「引用的是机器人」识别都依赖它。
+        // 只记成功送达的 —— 发送失败不算说过话。
+        if (target.scope === 'group') {
+          policy.dialog.noteBotReply(conversationKey('group', target.targetId), content);
+        }
+        return result;
+      });
+    },
     openStream: (target) => bot.openStream({
       target: {
         scope: target.scope,
@@ -133,11 +147,32 @@ export async function bootstrapGateway(
   // ── 附件发送适配器（qqbot_send_file 工具与交付物投递共用） ──
   // 包装 bot：让文件发送也走 msgId 兜底 + 被动回复限额管控。
   // 注意：SDK 文件发送暂不支持 event_id，故 allowEvent=false，跳过 event 候选。
+  // 平台拒绝被动回复（msg_id 过期等）时降级为主动推送重发一次。
   const mediaSender: MediaSenderLike = {
-    sendImage: (target, source) => bot.sendImage(resolveReplyTarget(target, replyLimiter, false), source),
-    sendVideo: (target, source) => bot.sendVideo(resolveReplyTarget(target, replyLimiter, false), source),
-    sendVoice: (target, source) => bot.sendVoice(resolveReplyTarget(target, replyLimiter, false), source),
-    sendFile: (target, source, opts) => bot.sendFile(resolveReplyTarget(target, replyLimiter, false), source, opts),
+    sendImage: (target, source) => sendWithPassiveFallback(
+      (t) => bot.sendImage(t, source),
+      resolveReplyTarget(target, replyLimiter, false),
+      logger,
+      proactiveQuota,
+    ),
+    sendVideo: (target, source) => sendWithPassiveFallback(
+      (t) => bot.sendVideo(t, source),
+      resolveReplyTarget(target, replyLimiter, false),
+      logger,
+      proactiveQuota,
+    ),
+    sendVoice: (target, source) => sendWithPassiveFallback(
+      (t) => bot.sendVoice(t, source),
+      resolveReplyTarget(target, replyLimiter, false),
+      logger,
+      proactiveQuota,
+    ),
+    sendFile: (target, source, opts) => sendWithPassiveFallback(
+      (t) => bot.sendFile(t, source, opts),
+      resolveReplyTarget(target, replyLimiter, false),
+      logger,
+      proactiveQuota,
+    ),
   };
 
   // 交付物投递：present 声明的文件在轮末发送到当前会话（outbound 路由触发）
@@ -162,10 +197,10 @@ export async function bootstrapGateway(
       if (parsed !== undefined) outbound.routeStreamFrame(parsed.agentId, parsed.delta);
     }, { global: true });
 
-  // ── 问答通道（ask_user_question → QQ 文本 + 按钮，waterfall answerer）──
+  // ── 问答通道（ask_user_question → QQ 文本 + 按钮） ──
   const questionChannel = new QuestionChannel(manager, sender, config, logger, turnTracker);
   manager.questionChannel = questionChannel;
-  questionChannel.install(ctx as unknown as Parameters<typeof questionChannel.install>[0]);
+  questionChannel.install(ctx);
 
   // ── 审批通道（approval/request → QQ 两按钮审批） ──
   const approvalChannel = new ApprovalChannel(manager, sender, config, logger, turnTracker);
@@ -189,18 +224,24 @@ export async function bootstrapGateway(
   });
 
   // 掉线可观测：willReconnect=false 表示不会再重连（随后 bot.start() 的 Promise 会失败）。
-  // 连接状态本身由 SDK 的 connectionState 维护，这里只负责日志。
-  bot.on('disconnected', (event: GatewayDisconnect) => {
-    const detail = `code=${event.code}${event.reason ? ` reason=${event.reason}` : ''}`;
-    if (event.willReconnect) {
-      logger.warn(`Bot disconnected (${detail}), reconnecting...`);
-    } else {
-      logger.error(`Bot disconnected permanently (${detail}), giving up`);
-    }
-  });
+  // disconnected 事件为 SDK 1.0.5+ 新增：旧版 handlers 表缺该键，bot.on 会抛
+  // TypeError（profiles 增量安装可能残留旧版 SDK）——降级为跳过监听而非崩溃
+  try {
+    bot.on('disconnected', (event: GatewayDisconnect) => {
+      const detail = `code=${event.code}${event.reason ? ` reason=${event.reason}` : ''}`;
+      if (event.willReconnect) {
+        logger.warn(`Bot disconnected (${detail}), reconnecting...`);
+      } else {
+        logger.error(`Bot disconnected permanently (${detail}), giving up`);
+      }
+    });
+  } catch (err) {
+    logger.warn(`qqbot-nodejs SDK 不支持 disconnected 事件（请升级 @tencent-connect/qqbot-nodejs 至 1.0.5+）: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   bot.on('ready', () => {
-    console.log(`[im-qqbot] Bot ready! appId=${config.appId}`);
+    // 走 logger（而非裸 console）才能落盘：该行是判断「bot 何时真正上线」的关键锚点
+    logger.info(`Bot ready! appId=${config.appId}`);
   });
 
   // ── 富媒体过期清理 ──
@@ -208,28 +249,29 @@ export async function bootstrapGateway(
     startMediaCleanup(ctx, config.media.ttlHours, logger);
   }
 
-  // ── 视觉工具注册（qqbot_describe_image，复用 dsh llm + attachments） ──
+  // ── 视觉模型 input 模态兜底（宿主 settings.yaml 写盘，属宿主配置而非 preset） ──
   ensureVisionInputModal(config.vision, logger);
-  registerDescribeImageTool(ctx, config.vision, logger);
 
-  // ── 附件发送工具注册（qqbot_send_file，发送器见上方 mediaSender） ──
-  registerSendFileTool(ctx, mediaSender, manager, config, logger, turnTracker);
+  // ── 把发送能力挂到 qqbot 服务上（工具子入口据此发送消息/文件） ──
+  service.attach({
+    textSender: sender,
+    mediaSender,
+    manager,
+    // llm / attachments 惰性取用：它们可能晚于本插件加载
+    resolveService: (name) => tryGetService(ctx, name),
+  });
+  logger.info('im-qqbot: qqbot 服务已就绪（发送通道已挂载）');
 
   // ── 生命周期 ──
   (ctx as unknown as { effect(fn: () => (() => Promise<void>) | void, name?: string): void })
     .effect(() => {
       logger.info(`Starting bot (appId=${config.appId})`);
-      // 紧挨着 start()：两者之间没有 await，轮询不会读到「已 attach 但尚未启动」的 idle（否则会闪一下离线）
-      connection?.attach(bot);
       bot.start().catch((err: unknown) => {
         logger.error(`Bot start failed: ${err instanceof Error ? err.message : String(err)}`);
-        // 启动失败时 SDK 直接置为 disconnected 并抛错，不发 disconnected 事件：原因在这里补进设置页
-        connection?.recordStartFailure(err);
       });
 
       return async () => {
         logger.info('Shutting down');
-        questionChannel.uninstall();
         await manager.disposeAll();
         bot.stop();
       };

@@ -8,7 +8,6 @@
 #   DEEPSEEK_API_KEY - DeepSeek API Key
 #   DSH_CWD         - Agent 工作目录（可选）
 #   HUNYUAN_API_KEY - 视觉模型 API Key（qqbot_describe_image 工具，hunyuan-vision）
-#   DSH_PRESET_ROOT - 系统预置 preset 目录（可选，默认 ./apps/cli/config/agent-presets）
 
 # ── 核心 spine ──
 - id: sessions
@@ -33,14 +32,38 @@
 
 # ── Agent Preset 服务（/preset 命令切换 preset 依赖） ──
 - id: agent-presets
-  name: '@deepseek-ai/dsh-agent-presets'
+  name: '@deepseek-ai/dsh-agent-preset-registry'
   config:
-    default: standard
-    roots:
-      # 系统预置 preset 目录（deepseek-harness 的 apps/cli/config/agent-presets，含 standard/code/cordis/minimal）
-      - path: ${DSH_PRESET_ROOT:-./apps/cli/config/agent-presets}
-        trust: system
-    # includeUserRoot 默认 true：额外加载 $DSH_HOME/.agent-presets（用户自定义 preset）
+    default: qqbot
+
+# ── QQ 会话使用的 agent preset ──
+#
+# 工具**不**由插件注入：qqbot_send_message / qqbot_send_file /
+# qqbot_describe_image 三个工具只在**本 preset 的 scope 内**注册，
+# 宿主其它会话看不到它们。
+- id: preset-qqbot
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: qqbot
+    name: QQ Bot
+    description: 面向 QQ 会话的组合：核心工具 + QQ 通道工具（发消息 / 发文件 / 看图）。
+    order: 10
+    plugins:
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: You are a helpful assistant chatting on QQ.
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+      - id: tool-fs
+        name: '@deepseek-ai/dsh-tool-fs'
+      - id: tool-fs-search
+        name: '@deepseek-ai/dsh-tool-fs-search'
+      - id: tool-web
+        name: '@deepseek-ai/dsh-tool-web'
+      # ── QQ 通道工具（要求 2：工具由 preset 声明，不做全局注入） ──
+      - id: qqbot-tools
+        name: '@tencent-connect/dsh-qqbot/tools'
 
 # ── 附件存储（describe_image 工具的 attachments.saveImage 依赖） ──
 - id: attachment-local
@@ -69,16 +92,6 @@
             contextWindow: 32768
             maxTokens: 4096
 
-# ── 执行能力（按需启用） ──
-- id: tool-bash
-  name: '@deepseek-ai/dsh-tool-bash'
-
-- id: tool-fs
-  name: '@deepseek-ai/dsh-tool-fs'
-
-- id: tool-web
-  name: '@deepseek-ai/dsh-tool-web'
-
 # ── 上下文管理 ──
 - id: compaction
   name: '@deepseek-ai/dsh-compaction-basic'
@@ -102,6 +115,12 @@
     model: deepseek-chat
     cwd: ${DSH_CWD:-/tmp/dsh-qqbot}
     requireMention: true
+    # 回复粒度：mention / all / scored
+    replyMode: mention
+    # false = agent 的收尾 message 不自动发到聊天，
+    # 模型必须显式调用 qqbot_send_message 才会对外发言
+    autoReply: false
+    preset: qqbot
     textChunkLimit: 4500
     sessionIdleTimeout: 1800000
     showToolResults: false

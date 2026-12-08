@@ -19,9 +19,65 @@
         # provider/model 留空：从宿主默认模型路由继承
         # 用户可通过 /model 命令在聊天中切换
         requireMention: true
+        # 回复粒度：mention（只回@机器人的消息）/ all（回所有消息）/
+        #           scored（本地打分器决定值不值得接话）
+        replyMode: mention
+        # false = agent 的收尾 message 不自动发到聊天；
+        # 模型必须显式调用 qqbot_send_message 才会对外发言。
+        # 改成 true 可回到旧行为（收尾 message 直接作为 QQ 回复）。
+        autoReply: false
+        # QQ 会话默认使用下面声明的 qqbot-default preset（其中含 QQ 通道工具）。
+        # 换成别的 preset 时，请在该 preset 里也加上
+        #   - id: qqbot-tools
+        #     name: '@tencent-connect/dsh-qqbot/tools'
+        preset: qqbot-default
         textChunkLimit: 4500
         sessionIdleTimeout: 1800000
         maxQueue: 20
         processingTimeoutMs: 1800000
         historyLimit: 10
         debug: false
+
+# ── 声明 QQ 会话使用的默认 agent preset ──
+#
+# 工具**不**由插件注入：qqbot_send_message / qqbot_send_file /
+# qqbot_describe_image 三个工具只在**本 preset 的 scope 内**注册，
+# 宿主其它会话看不到它们。
+#
+# 预设 id 用 `qqbot-default`（而不是 `qqbot`）：preset 是**部署方**的组合单元，
+# 同一个 profile 里若已存在名为 `qqbot` 的 preset（常见：自建 preset 包），
+# 两个行都用 `qqbot` 会撞 id、且 preset id 重复会让 registry 拒绝加载。
+# 想让 QQ 会话用哪套预设，在插件行的 `preset` 字段或 profile patch 里指定即可。
+- insert:
+    - id: preset-qqbot-default
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: qqbot-default
+        name: QQ Bot (default)
+        description: 面向 QQ 会话的默认组合：核心工具 + QQ 通道工具（发消息 / 发文件 / 看图）。
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a helpful assistant chatting on QQ.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            # sampleOverCapGlobResults 是必填项，缺了整条 preset 挂载失败
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+          # ── QQ 通道工具（要求 2：工具由 preset 声明，不做全局注入） ──
+          - id: qqbot-tools
+            name: '@tencent-connect/dsh-qqbot/tools'
