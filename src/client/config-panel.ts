@@ -14,8 +14,8 @@ import { Button, Input, Switch, SegmentedControl } from '@deepseek-ai/dsh-client
 
 import { rpcCall, RpcError } from './rpc.ts';
 import { CONFIG_METHODS, CONFIG_RPC_ENDPOINT, RPC_ERROR_CODES, type ModelCatalogResult } from '../shared/rpc-protocol.ts';
-import { configDraft, configPatch, DEFAULT_ACCESS, DEFAULT_VISION, isConfigDirty, modelRefOf, normalizeConfig, parseConfigDraft, parseModelRef, rebaseConfig, type AccessControlWire, type ConfigDraft, type ConfigWire } from './config-form-state.ts';
-import type { MessageHandlingMode } from '../config.ts';
+import { configDraft, configPatch, DEFAULT_ACCESS, DEFAULT_LOGGING, DEFAULT_VISION, isConfigDirty, modelRefOf, normalizeConfig, parseConfigDraft, parseModelRef, rebaseConfig, type AccessControlWire, type ConfigDraft, type ConfigWire } from './config-form-state.ts';
+import type { MessageHandlingMode, ReplyMode } from '../config.ts';
 import { SlashCommandList } from './slash-command-list.ts';
 import { ComboboxField, type ComboboxOption } from './combobox-field.ts';
 import { chatModelOptions, visionModelOptions } from './combobox-logic.ts';
@@ -50,6 +50,13 @@ const MODE_OPTIONS: ReadonlyArray<{ value: AccessMode; label: string }> = [
 const MESSAGE_HANDLING_OPTIONS: ReadonlyArray<{ value: MessageHandlingMode; label: string }> = [
   { value: 'queue', label: '排队' },
   { value: 'interrupt', label: '插话' },
+];
+
+/** 回复粒度（默认由 ConfigSchema 与表单共同兜底为 mention） */
+const REPLY_MODE_OPTIONS: ReadonlyArray<{ value: ReplyMode; label: string }> = [
+  { value: 'mention', label: '仅@我' },
+  { value: 'all', label: '全部消息' },
+  { value: 'scored', label: '智能判断' },
 ];
 
 const DRAFT_STORAGE_KEY = 'im-qqbot/config-draft/v1';
@@ -281,6 +288,19 @@ export function ConfigPanel({ bindPhase, appId }: ConfigPanelProps = {}): ReactN
     setResult(null);
   }, [replaceDraft]);
 
+  // 日志数字输入：只收非负数字，空值/非法值按 0 处理（服务端同样拒绝负数）
+  const applyLoggingNumber = useCallback((key: 'maxMB' | 'keep', raw: string): void => {
+    const current = draftRef.current;
+    if (current === null) return;
+    const parsed = Number(raw);
+    const logging = current.form.logging ?? DEFAULT_LOGGING;
+    replaceDraft({
+      ...current,
+      form: { ...current.form, logging: { ...logging, [key]: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0 } },
+    });
+    setResult(null);
+  }, [replaceDraft]);
+
   const submit = useCallback((event: FormEvent): void => {
     event.preventDefault();
     const current = draftRef.current;
@@ -375,6 +395,9 @@ export function ConfigPanel({ bindPhase, appId }: ConfigPanelProps = {}): ReactN
           ? '次展示里标注了模型是否支持图片输入；目录仅供参考，也可直接输入「提供方/模型」。'
           : '视觉模型需要写成「提供方/模型」，如 pi-ai/qwen-vl-max';
   const access = form.access ?? DEFAULT_ACCESS;
+  // 回复粒度：显式值优先，缺省时按 requireMention 回退（与服务端 resolveReplyMode 一致）
+  const replyMode = form.replyMode ?? (form.requireMention === false ? 'all' : 'mention');
+  const logging = form.logging ?? DEFAULT_LOGGING;
   const message = busy ? '正在保存配置…' : result?.message ?? (dirty
     ? draftNotice ?? '有未保存修改。保存会重载插件，并中断正在运行的 QQ 任务。'
     : '没有未保存的修改。');
@@ -414,6 +437,27 @@ export function ConfigPanel({ bindPhase, appId }: ConfigPanelProps = {}): ReactN
           createElement('span', { className: 'imqb-cfg-label' }, label),
           createElement(Switch, { label, checked: form[key] ?? key !== 'showToolResults',
             onChange: (value: boolean) => patch(key, value) })))),
+      createElement('div', { className: 'imqb-cfg-field' },
+        createElement('div', { className: 'imqb-cfg-head' },
+          createElement('span', { className: 'imqb-cfg-label' }, '回复粒度'),
+          createElement(SegmentedControl<ReplyMode>, {
+            id: 'imqq-reply-mode',
+            value: replyMode,
+            options: REPLY_MODE_OPTIONS,
+            onChange: (value: ReplyMode) => patch('replyMode', value),
+            label: '回复粒度',
+            disabled: busy,
+          }),
+        ),
+        createElement('p', { className: 'imqb-cfg-hint' }, '仅@我：只回 @ 机器人的群消息；全部消息：回所有消息；智能判断：先过本地打分器，分数不够就不唤醒 agent，被跳过的消息留到下次唤醒时作为上下文。显式选择后优先于上方「群聊仅回复 @机器人的消息」开关。'),
+      ),
+      createElement('div', { className: 'imqb-cfg-field' },
+        createElement('div', { className: 'imqb-cfg-head' },
+          createElement('span', { className: 'imqb-cfg-label' }, '自动发送回复'),
+          createElement(Switch, { label: '自动发送回复', checked: form.autoReply ?? true,
+            onChange: (value: boolean) => patch('autoReply', value) })),
+        createElement('p', { className: 'imqb-cfg-hint' }, '开启时 agent 收尾的 message 会自动发到聊天；关闭后模型必须显式调用 qqbot_send_message 才对外发言。'),
+      ),
       createElement('div', { className: 'imqb-cfg-field' },
         createElement('div', { className: 'imqb-cfg-head' },
           createElement('span', { className: 'imqb-cfg-label' }, '消息处理方式'),
@@ -481,6 +525,29 @@ export function ConfigPanel({ bindPhase, appId }: ConfigPanelProps = {}): ReactN
         broadWarning: '列表里有 ~ 或 / 这类覆盖面过大的目录，其下所有文件都能被机器人读取并发送，建议移除并改为更具体的目录。',
         onChange: (extraRoots: string[]) => patch('sendFile', { extraRoots }),
       }),
+      createElement('div', { className: 'imqb-cfg-group-title' }, '日志'),
+      createElement('div', { className: 'imqb-cfg-field' },
+        createElement('label', { className: 'imqb-cfg-label', htmlFor: 'imqq-logging-file' }, '日志文件路径'),
+        createElement(Input, { id: 'imqq-logging-file', className: 'imqb-cfg-input', value: logging.file ?? '', placeholder: '留空使用默认路径',
+          disabled: busy, onChange: (event: React.ChangeEvent<HTMLInputElement>) => patch('logging', { ...logging, file: event.target.value }) }),
+        createElement('p', { className: 'imqb-cfg-hint' }, '留空写入 {DSH_HOME}/logs/im-qqbot.log；也可填绝对路径、以 ~ 开头的路径或相对 DSH_HOME 的路径。')),
+      ...([
+        ['maxMB', '单文件上限(MB)', '单个日志文件的上限；0 表示不轮转。'],
+        ['keep', '保留份数', '按 .1、.2 轮转时保留的历史文件份数。'],
+      ] as const).map(([key, label, help]) => createElement('div', { className: 'imqb-cfg-field', key },
+        createElement('label', { className: 'imqb-cfg-label', htmlFor: `imqq-logging-${key}` }, label),
+        createElement(Input, {
+          id: `imqq-logging-${key}`, className: 'imqb-cfg-number', type: 'number', min: 0, step: 'any',
+          value: logging[key], disabled: busy,
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => applyLoggingNumber(key, event.target.value),
+        }),
+        createElement('p', { className: 'imqb-cfg-hint' }, help))),
+      createElement('div', { className: 'imqb-cfg-field' },
+        createElement('div', { className: 'imqb-cfg-head' },
+          createElement('span', { className: 'imqb-cfg-label' }, '记录 debug 日志'),
+          createElement(Switch, { label: '记录 debug 日志', checked: logging.debug,
+            onChange: (value: boolean) => patch('logging', { ...logging, debug: value }) })),
+        createElement('p', { className: 'imqb-cfg-hint' }, 'dsh web 的宿主控制台不可回溯，开启后 debug 级日志也会写入文件。')),
     ),
     createElement('div', { className: 'imqb-cfg-footer' },
       createElement('p', { className: `imqb-cfg-note${result === null ? '' : result.kind === 'failed' ? ' imqb-cfg-note--error' : ' imqb-cfg-note--ok'}`, role: result?.kind === 'failed' ? 'alert' : 'status', 'aria-live': 'polite' }, message),

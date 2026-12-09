@@ -184,6 +184,8 @@ const CONFIG_PANEL_CSS = `
 .imqb-cfg-note--ok { color: var(--dsw-alias-label-secondary); }
 /* cwd 输入框：路径用等宽字体 */
 .imqb-cfg-input { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+/* 数字输入框（日志上限/保留份数等）：短值，不占满整行 */
+.imqb-cfg-number { width: 120px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 /* 目录清单：已添加项逐条展示，底部单行输入追加 */
 .imqb-list { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .imqb-listItem {

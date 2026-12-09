@@ -1,4 +1,5 @@
 import { MESSAGE_HANDLING_MODES, type MessageHandlingMode } from '../shared/message-handling-mode.ts';
+import type { ReplyMode } from '../config.ts';
 
 /** Editable QQ settings and field-level draft reconciliation. */
 export interface AccessControlWire {
@@ -21,11 +22,21 @@ export interface SendFileWire {
   extraRoots: string[];
 }
 
+/** 日志落盘在设置页可编辑的子集（服务端只回显并接受这四个键，其余手写项保存时保留） */
+export interface LoggingWire {
+  file?: string;
+  maxMB: number;
+  keep: number;
+  debug: boolean;
+}
+
 /** Credential secrets are never included in the browser settings response. */
 export interface ConfigWire {
   accessRevision?: string;
   appId?: string;
   requireMention?: boolean;
+  replyMode?: ReplyMode;
+  autoReply?: boolean;
   streaming?: boolean;
   showToolResults?: boolean;
   debug?: boolean;
@@ -39,11 +50,13 @@ export interface ConfigWire {
   cwd?: string;
   vision?: VisionWire;
   sendFile?: SendFileWire;
+  logging?: LoggingWire;
 }
 
 const EDITABLE_KEYS = ['access', 'requireMention', 'streaming', 'showToolResults', 'debug',
+  'replyMode', 'autoReply',
   'provider', 'model', 'preset', 'groupPrompt', 'directPrompt', 'messageHandlingMode', 'cwd',
-  'vision', 'sendFile'] as const;
+  'vision', 'sendFile', 'logging'] as const;
 const ACCESS_KEYS = ['c2cMode', 'c2cAllow', 'groupMode', 'groupAllow', 'commandMode'] as const;
 
 export const DEFAULT_ACCESS: AccessControlWire = {
@@ -52,6 +65,17 @@ export const DEFAULT_ACCESS: AccessControlWire = {
 
 /** 与 ConfigSchema 的 vision 默认值一致（未启用、未选模型） */
 export const DEFAULT_VISION: VisionWire = { enabled: false, provider: '', model: '' };
+
+/** 与 ConfigSchema 的 logging 默认值一致（5 MB / 保留 2 份 / 不落 debug） */
+export const DEFAULT_LOGGING: LoggingWire = { file: '', maxMB: 5, keep: 2, debug: false };
+
+/** 回复粒度可选值（与 ConfigSchema 的 replyMode 一致） */
+const REPLY_MODES: readonly ReplyMode[] = ['mention', 'all', 'scored'];
+
+/** 草稿里的回复粒度是否合法（与 ConfigSchema 的枚举一致） */
+function isReplyMode(value: unknown): value is ReplyMode {
+  return typeof value === 'string' && REPLY_MODES.includes(value as ReplyMode);
+}
 
 function equal(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -68,6 +92,15 @@ export function normalizeConfig(form: ConfigWire): ConfigWire {
   if (form.sendFile !== undefined) {
     normalized.sendFile = { extraRoots: lines(form.sendFile.extraRoots) };
   }
+  // 服务端对 logging.file 去空白；maxMB / keep 必须是非负数字（数字输入框可能给出空值）
+  if (form.logging !== undefined) {
+    normalized.logging = {
+      file: (form.logging.file ?? '').trim(),
+      maxMB: nonNegativeNumber(form.logging.maxMB, DEFAULT_LOGGING.maxMB),
+      keep: nonNegativeNumber(form.logging.keep, DEFAULT_LOGGING.keep),
+      debug: form.logging.debug,
+    };
+  }
   if (form.access === undefined) return normalized;
   return {
     ...normalized,
@@ -77,6 +110,11 @@ export function normalizeConfig(form: ConfigWire): ConfigWire {
 
 function lines(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
+}
+
+/** 非负数字：非有限值或负数回落到 fallback（服务端同样拒绝这类值） */
+function nonNegativeNumber(value: number, fallback: number): number {
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
 /** 与服务端一致：extraRoots 条目数上限 */
@@ -193,6 +231,8 @@ export function parseConfigDraft(value: unknown): ConfigDraft | undefined {
     for (const key of ['requireMention', 'streaming', 'showToolResults', 'debug']) {
       if (fields[key] !== undefined && typeof fields[key] !== 'boolean') return false;
     }
+    if (fields.replyMode !== undefined && !isReplyMode(fields.replyMode)) return false;
+    if (fields.autoReply !== undefined && typeof fields.autoReply !== 'boolean') return false;
     if (fields.messageHandlingMode !== undefined
       && !MESSAGE_HANDLING_MODES.includes(String(fields.messageHandlingMode) as MessageHandlingMode)) return false;
     // 形态不符的嵌套对象直接丢弃草稿：normalizeConfig 依赖这些字段存在且类型正确
@@ -207,6 +247,15 @@ export function parseConfigDraft(value: unknown): ConfigDraft | undefined {
       if (sendFile === null || typeof sendFile !== 'object' || Array.isArray(sendFile)) return false;
       const { extraRoots } = sendFile as Partial<SendFileWire>;
       if (!Array.isArray(extraRoots) || !extraRoots.every((entry: unknown) => typeof entry === 'string')) return false;
+    }
+    const logging = fields.logging;
+    if (logging !== undefined) {
+      if (logging === null || typeof logging !== 'object' || Array.isArray(logging)) return false;
+      const { file, maxMB, keep, debug } = logging as Partial<LoggingWire>;
+      if (file !== undefined && typeof file !== 'string') return false;
+      if (typeof maxMB !== 'number' || !Number.isFinite(maxMB) || maxMB < 0) return false;
+      if (typeof keep !== 'number' || !Number.isFinite(keep) || keep < 0) return false;
+      if (typeof debug !== 'boolean') return false;
     }
     if (fields.access !== undefined) {
       if (fields.access === null || typeof fields.access !== 'object') return false;

@@ -192,6 +192,69 @@ describe('vision and extra-root drafts', () => {
   });
 });
 
+describe('reply-mode, auto-reply and logging drafts', () => {
+  it('submits a reply-mode and auto-reply edit and keeps them through a server refresh', () => {
+    const base = baseline();
+    const form: ConfigWire = { ...base, replyMode: 'scored', autoReply: false };
+
+    expect(configPatch(base, form)).toEqual({ replyMode: 'scored', autoReply: false });
+    const rebased = rebaseConfig(base, form, { ...base, streaming: false });
+    expect(rebased.replyMode).toBe('scored');
+    expect(rebased.autoReply).toBe(false);
+    expect(rebased.streaming).toBe(false);
+    expect(configDraft(rebased, form).form).toMatchObject({ replyMode: 'scored', autoReply: false });
+  });
+
+  it('normalizes a logging edit like the server does, so the readback matches the submission', () => {
+    const base: ConfigWire = { ...baseline(), logging: { file: '', maxMB: 5, keep: 2, debug: false } };
+    const edited: ConfigWire = { ...base, logging: { file: ' /var/log/qqbot.log ', maxMB: 20, keep: 3, debug: true } };
+
+    expect(normalizeConfig(edited).logging).toEqual({ file: '/var/log/qqbot.log', maxMB: 20, keep: 3, debug: true });
+    expect(configPatch(base, normalizeConfig(edited))).toEqual({
+      logging: { file: '/var/log/qqbot.log', maxMB: 20, keep: 3, debug: true },
+    });
+    // 编辑态保留原样，只有提交快照被规范化
+    expect(edited.logging?.file).toBe(' /var/log/qqbot.log ');
+  });
+
+  it('treats a cleared log file as the default path and falls back from an unusable number', () => {
+    const base: ConfigWire = { ...baseline(), logging: { file: '/var/log/qqbot.log', maxMB: 5, keep: 2, debug: false } };
+
+    expect(normalizeConfig({ ...base, logging: { file: '   ', maxMB: 5, keep: 2, debug: false } }).logging)
+      .toEqual({ file: '', maxMB: 5, keep: 2, debug: false });
+    expect(normalizeConfig({ ...base, logging: { file: '', maxMB: Number.NaN, keep: -1, debug: false } }).logging)
+      .toEqual({ file: '', maxMB: 5, keep: 2, debug: false });
+  });
+
+  it('keeps a logging edit while a server refresh replaces the untouched settings', () => {
+    const base = baseline();
+    const form: ConfigWire = { ...base, logging: { file: '~/qqbot.log', maxMB: 10, keep: 1, debug: true } };
+    const incoming: ConfigWire = { ...base, logging: { file: '', maxMB: 5, keep: 2, debug: false }, cwd: '/new' };
+
+    const rebased = rebaseConfig(base, form, incoming);
+
+    expect(rebased.logging).toEqual({ file: '~/qqbot.log', maxMB: 10, keep: 1, debug: true });
+    expect(rebased.cwd).toBe('/new');
+    expect(parseConfigDraft(configDraft(rebased, form))?.form.logging).toEqual(form.logging);
+  });
+
+  it('rejects corrupt reply-mode and logging drafts', () => {
+    const base = baseline();
+    expect(parseConfigDraft({ baseline: base, form: { ...base, replyMode: 'bogus' as never } })).toBeUndefined();
+    expect(parseConfigDraft({ baseline: base, form: { ...base, autoReply: 'yes' as never } })).toBeUndefined();
+    expect(parseConfigDraft({ baseline: base, form: { ...base, logging: ['5'] as never } })).toBeUndefined();
+    expect(parseConfigDraft({ baseline: base, form: { ...base, logging: { maxMB: 5, keep: 2 } as never } })).toBeUndefined();
+    expect(parseConfigDraft({ baseline: base, form: { ...base, logging: { file: 42, maxMB: 5, keep: 2, debug: false } as never } })).toBeUndefined();
+    expect(parseConfigDraft({ baseline: base, form: { ...base, logging: { file: '', maxMB: -1, keep: 2, debug: false } } })).toBeUndefined();
+    const valid = configDraft(base, {
+      ...base, replyMode: 'all', autoReply: false, logging: { file: '', maxMB: 0, keep: 0, debug: true },
+    });
+    expect(parseConfigDraft(valid)?.form).toMatchObject({
+      replyMode: 'all', autoReply: false, logging: { file: '', maxMB: 0, keep: 0, debug: true },
+    });
+  });
+});
+
 describe('extra-root input validation', () => {
   it.each(['/srv/share', '~/projects', '~', 'C:\\Users\\me', 'D:/share', '\\\\server\\share'])('accepts %s like the server does', (path) => {
     expect(extraRootError(path)).toBeNull();

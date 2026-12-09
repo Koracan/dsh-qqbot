@@ -19,7 +19,7 @@ import {
   AccessConfigConflict,
 } from '../setup/persist.ts';
 import { getProfileDir } from '../shared/index.ts';
-import { AccessControlSchema } from '../config.ts';
+import { AccessControlSchema, type ReplyMode } from '../config.ts';
 import { CONFIG_METHODS, RPC_ERROR_CODES } from '../shared/rpc-protocol.ts';
 import { MESSAGE_HANDLING_MODES, type MessageHandlingMode } from '../shared/message-handling-mode.ts';
 import type { ModelOptionsProvider } from './model-options.ts';
@@ -41,6 +41,7 @@ export interface ConfigRpcOptions {
 /** 设置页可编辑的配置键（白名单：只收用户必要的字段，其余走 patch/env） */
 const EDITABLE_CONFIG_KEYS = new Set([
   'requireMention', 'streaming', 'showToolResults', 'debug',
+  'replyMode', 'autoReply',
   'provider', 'model', 'preset',
   'groupPrompt', 'directPrompt',
   'messageHandlingMode',
@@ -48,19 +49,23 @@ const EDITABLE_CONFIG_KEYS = new Set([
   'cwd',
   'vision',
   'sendFile',
+  'logging',
 ]);
 
 /**
  * 设置页只编辑其子集的嵌套对象：线上只传输子集键（见下方 wire 投影），
  * 写入时与当前生效对象合并，保留 restrictPaths / defaultPrompt 等未在设置页暴露的手写项。
  */
-const NESTED_MERGE_KEYS = ['vision', 'sendFile'] as const;
+const NESTED_MERGE_KEYS = ['vision', 'sendFile', 'logging'] as const;
 
 /** vision 在设置页可编辑的子集 */
 const VISION_WIRE_KEYS = ['enabled', 'provider', 'model'] as const;
 
 /** sendFile 在设置页可编辑的子集 */
 const SENDFILE_WIRE_KEYS = ['extraRoots'] as const;
+
+/** logging 在设置页可编辑的子集（merge 时保留用户手写的其它子键） */
+const LOGGING_WIRE_KEYS = ['file', 'maxMB', 'keep', 'debug'] as const;
 
 /** extraRoots 条目数上限（每条都会做一次 realpath，过长只会拖慢每次发文件） */
 const MAX_EXTRA_ROOTS = 32;
@@ -71,6 +76,8 @@ const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
   streaming: (v) => booleanSchema(v, 'streaming'),
   showToolResults: (v) => booleanSchema(v, 'showToolResults'),
   debug: (v) => booleanSchema(v, 'debug'),
+  replyMode: replyModeSchema,
+  autoReply: (v) => booleanSchema(v, 'autoReply'),
   provider: stringSchema('provider'),
   model: stringSchema('model'),
   preset: stringSchema('preset'),
@@ -81,6 +88,7 @@ const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
   cwd: (v) => pathSchema(v, 'cwd'),
   vision: visionSchema,
   sendFile: sendFileSchema,
+  logging: loggingSchema,
 };
 
 function messageHandlingModeSchema(value: unknown): MessageHandlingMode {
@@ -88,6 +96,16 @@ function messageHandlingModeSchema(value: unknown): MessageHandlingMode {
     throw new TypeError(`messageHandlingMode 必须是 ${MESSAGE_HANDLING_MODES.join(' 或 ')}`);
   }
   return value as MessageHandlingMode;
+}
+
+/** 回复粒度可选值（与 ConfigSchema 的 replyMode 一致） */
+const REPLY_MODES: readonly ReplyMode[] = ['mention', 'all', 'scored'];
+
+function replyModeSchema(value: unknown): ReplyMode {
+  if (typeof value !== 'string' || !REPLY_MODES.includes(value as ReplyMode)) {
+    throw new TypeError(`replyMode 必须是 ${REPLY_MODES.join(' 或 ')}`);
+  }
+  return value as ReplyMode;
 }
 
 /**
@@ -149,6 +167,36 @@ function sendFileSchema(value: unknown): Record<string, unknown> {
   return { extraRoots };
 }
 
+/**
+ * logging 子集：file / maxMB / keep / debug。
+ * maxMB 与 keep 必须是非负数字（maxMB=0 表示不轮转）；file 留空表示默认路径，
+ * 其余按 file-logger 的 resolveLogFile 解析（~ 展开，相对路径按 DSH_HOME）。
+ */
+function loggingSchema(value: unknown): Record<string, unknown> {
+  const logging = subsetSchema(value, 'logging', LOGGING_WIRE_KEYS);
+  if (logging.file !== undefined) logging.file = logFileSchema(logging.file);
+  if (logging.maxMB !== undefined) logging.maxMB = nonNegativeNumberSchema(logging.maxMB, 'logging.maxMB');
+  if (logging.keep !== undefined) logging.keep = nonNegativeNumberSchema(logging.keep, 'logging.keep');
+  if (logging.debug !== undefined) logging.debug = booleanSchema(logging.debug, 'logging.debug');
+  return logging;
+}
+
+/** logging.file：留空=默认路径；与 cwd 共用长度与控制字符限制，但允许 ~ 与相对 DSH_HOME 的路径 */
+function logFileSchema(value: unknown): string {
+  if (typeof value !== 'string') throw new TypeError('logging.file 必须是字符串');
+  const file = value.trim();
+  if (file.length > 4096) throw new TypeError('logging.file 过长');
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(file)) throw new TypeError('logging.file 不能包含控制字符');
+  return file;
+}
+
+/** 非负数字校验（0 合法；负数、NaN 与 Infinity 拒绝） */
+function nonNegativeNumberSchema(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new TypeError(`${name} 必须是非负数字`);
+  return value;
+}
+
 function booleanSchema(value: unknown, name: string): boolean {
   if (typeof value !== 'boolean') throw new TypeError(`${name} 必须是布尔值`);
   return value;
@@ -205,13 +253,16 @@ function handleConfigGet(options: ConfigRpcOptions): RpcResult {
   const current = options.currentConfig?.() ?? {};
   // Never return secrets or configuration belonging to the retired memory backend.
   const { appSecret: _s, memory: _retired, ...safe } = current;
-  const { vision: _fullVision, sendFile: _fullSendFile, ...flat } = safe;
+  const { vision: _fullVision, sendFile: _fullSendFile, logging: _fullLogging, ...flat } = safe;
   const config: Record<string, unknown> = { ...flat };
   if (isRecord(_fullVision)) {
     config.vision = Object.fromEntries(VISION_WIRE_KEYS.filter((key) => _fullVision[key] !== undefined).map((key) => [key, _fullVision[key]]));
   }
   if (isRecord(_fullSendFile)) {
     config.sendFile = Object.fromEntries(SENDFILE_WIRE_KEYS.filter((key) => _fullSendFile[key] !== undefined).map((key) => [key, _fullSendFile[key]]));
+  }
+  if (isRecord(_fullLogging)) {
+    config.logging = Object.fromEntries(LOGGING_WIRE_KEYS.filter((key) => _fullLogging[key] !== undefined).map((key) => [key, _fullLogging[key]]));
   }
   try {
     const expectedAppId = options.boundAppId?.() ?? (typeof current.appId === 'string' ? current.appId : undefined);

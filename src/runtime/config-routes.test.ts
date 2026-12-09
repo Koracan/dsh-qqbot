@@ -76,6 +76,23 @@ describe('config rpc handler', () => {
     expect(JSON.stringify(config)).not.toMatch(/defaultPrompt|maxBytes|restrictPaths|maxFiles/);
   });
 
+  it('config.get：replyMode / autoReply 原样回显，logging 只回显设置页可编辑的子集', async () => {
+    const { call } = createHarness({
+      currentConfig: () => ({
+        appId: '102120114',
+        replyMode: 'scored',
+        autoReply: false,
+        logging: { file: '/var/log/im-qqbot.log', maxMB: 20, keep: 3, debug: true, handwritten: 'keep me private' },
+      }),
+    });
+    const result = await call(CONFIG_METHODS.configGet);
+    const config = (result as { value: { config: Record<string, unknown> } }).value.config;
+    expect(config.replyMode).toBe('scored');
+    expect(config.autoReply).toBe(false);
+    expect(config.logging).toEqual({ file: '/var/log/im-qqbot.log', maxMB: 20, keep: 3, debug: true });
+    expect(JSON.stringify(config)).not.toMatch(/handwritten/);
+  });
+
   it('rejects a previous account revision after credentials change even when the access settings match', async () => {
     profileDirState.dir = mkdtempSync(join(tmpdir(), 'qq-access-rebind-'));
     const initial = readProfileAccess(undefined);
@@ -311,6 +328,57 @@ describe('config rpc handler', () => {
     expect(await call(CONFIG_METHODS.configSet, { sendFile: { extraRoots: [], restrictPaths: false } })).toMatchObject({
       ok: false, error: { code: 'config/invalid', message: expect.stringContaining('sendFile') },
     });
+    expect(onUpdateConfig).not.toHaveBeenCalled();
+  });
+
+  it('config.set：replyMode / autoReply / logging 合法值通过，logging 与当前生效对象合并', async () => {
+    // 生效配置随写入更新，模拟保存重载后新 fiber 读到的值
+    const current: Record<string, unknown> = {
+      logging: { file: '/var/log/old.log', maxMB: 5, keep: 2, debug: false, handwritten: true },
+    };
+    const onUpdateConfig = vi.fn((patch: Record<string, unknown>) => {
+      Object.assign(current, patch);
+      return true;
+    });
+    const { call } = createHarness({ onUpdateConfig, currentConfig: () => current });
+    expect(await call(CONFIG_METHODS.configSet, {
+      replyMode: 'scored', autoReply: false, logging: { file: ' /var/log/qqbot.log ', maxMB: 20, keep: 3, debug: true },
+    })).toMatchObject({ ok: true });
+    expect(onUpdateConfig).toHaveBeenLastCalledWith({
+      replyMode: 'scored',
+      autoReply: false,
+      logging: { file: '/var/log/qqbot.log', maxMB: 20, keep: 3, debug: true, handwritten: true },
+    });
+    // 只改子集：未在设置页暴露的手写项与其余子键都保持当前生效值
+    expect(await call(CONFIG_METHODS.configSet, { logging: { debug: false } })).toMatchObject({ ok: true });
+    expect(onUpdateConfig).toHaveBeenLastCalledWith({
+      logging: { file: '/var/log/qqbot.log', maxMB: 20, keep: 3, debug: false, handwritten: true },
+    });
+    expect(onUpdateConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it('config.set：replyMode / autoReply / logging 的非法值被拒绝', async () => {
+    const onUpdateConfig = vi.fn(() => true);
+    const { call } = createHarness({ onUpdateConfig });
+    for (const replyMode of ['bogus', '', true]) {
+      expect(await call(CONFIG_METHODS.configSet, { replyMode })).toMatchObject({
+        ok: false, error: { code: 'config/invalid', message: expect.stringContaining('replyMode') },
+      });
+    }
+    for (const autoReply of ['yes', 1, null]) {
+      expect(await call(CONFIG_METHODS.configSet, { autoReply })).toMatchObject({
+        ok: false, error: { code: 'config/invalid', message: expect.stringContaining('autoReply') },
+      });
+    }
+    for (const logging of [
+      { maxMB: -1 }, { maxMB: '5' }, { maxMB: Number.NaN }, { maxMB: Number.POSITIVE_INFINITY },
+      { keep: -1 }, { keep: '2' }, { debug: 'yes' }, { file: 42 }, { file: 'a\u0000b' },
+      { maxMB: 5, verbose: true }, 'not-an-object', ['5'],
+    ]) {
+      expect(await call(CONFIG_METHODS.configSet, { logging })).toMatchObject({
+        ok: false, error: { code: 'config/invalid', message: expect.stringContaining('logging') },
+      });
+    }
     expect(onUpdateConfig).not.toHaveBeenCalled();
   });
 

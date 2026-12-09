@@ -115,6 +115,7 @@ interface TestProps {
   disabled?: boolean;
   label?: string;
   value?: string;
+  checked?: boolean;
   onClick?: () => void;
   onChange?: (value: string) => void;
   onSubmit?: (event: { preventDefault(): void }) => void;
@@ -273,6 +274,63 @@ describe('QQ settings recovery', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(writes[0]).toMatchObject({ expectedAppId: 'bot', provider: 'openai', model: 'gpt-4o' });
+  });
+
+  it('edits reply granularity, auto-reply and logging and submits them in one patch', async () => {
+    vi.useFakeTimers();
+    const writes: ConfigWire[] = [];
+    let config: ConfigWire = {
+      appId: 'bot', replyMode: 'mention', autoReply: true,
+      logging: { file: '', maxMB: 5, keep: 2, debug: false },
+    };
+    rpcBus.dispatch = async (_endpoint, method, payload) => {
+      switch (method) {
+        case CONFIG_METHODS.configGet:
+          return { config };
+        case CONFIG_METHODS.modelOptions:
+          return { providers: [], presets: [] };
+        case CONFIG_METHODS.modelCatalog:
+          return { providers: [] };
+        case CONFIG_METHODS.commands:
+          return { commands: [] };
+        case CONFIG_METHODS.configSet: {
+          const patch = payload as unknown as ConfigWire;
+          writes.push(patch);
+          config = { ...config, ...patch };
+          return { ok: true };
+        }
+        default:
+          return {};
+      }
+    };
+
+    const render = mount(() => ConfigPanel({ bindPhase: 'bound', appId: 'bot' }));
+    // 组件 handler 按真实 props 取用，以桩事件调用（不给每种控件扩展 TestProps）
+    const change = (handler: unknown, value: unknown): void => (handler as (value: unknown) => void)(value);
+    const byId = (id: string) => find(render(), props => props.id === id)!.props;
+    const byLabel = (label: string) => find(render(), props => props.label === label && props.onChange !== undefined)!.props;
+    render();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(byLabel('回复粒度').value).toBe('mention');
+    expect(byLabel('自动发送回复').checked).toBe(true);
+    expect(byLabel('记录 debug 日志').checked).toBe(false);
+
+    change(byLabel('回复粒度').onChange, 'scored');
+    change(byLabel('自动发送回复').onChange, false);
+    change(byId('imqq-logging-file').onChange, { target: { value: ' /var/log/qqbot.log ' } });
+    change(byId('imqq-logging-maxMB').onChange, { target: { value: '20' } });
+    change(byId('imqq-logging-keep').onChange, { target: { value: '3' } });
+    change(byLabel('记录 debug 日志').onChange, true);
+    find(render(), props => !!props.onSubmit)!.props.onSubmit!({ preventDefault() {} });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(writes[0]).toMatchObject({
+      expectedAppId: 'bot',
+      replyMode: 'scored',
+      autoReply: false,
+      logging: { file: '/var/log/qqbot.log', maxMB: 20, keep: 3, debug: true },
+    });
   });
 
   it('keeps a valid code usable through a missing endpoint and stops on a confirmed end', async () => {
