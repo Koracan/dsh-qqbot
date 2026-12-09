@@ -19,11 +19,22 @@ import type { ModelRoute, ModelEntry } from './types.ts';
 import { PrefsStore } from './prefs-store.ts';
 import { SettingsReader } from './settings-reader.ts';
 
+/** 宿主模型目录条目（只取模态字段：用于判断能不能吃图片） */
+interface LlmModelLike {
+  id: string;
+  name?: string;
+  /** 模型接受的输入模态（宿主词表：text / image）；缺省 = 未声明 */
+  inputModalities?: readonly string[];
+}
+
 /** ctx.llm 服务的最小接口（listProviders 同步，listModels 异步） */
 interface LlmServiceLike {
   listProviders(): Array<{ id: string; name: string }> | string[];
-  listModels(providerId: string): Promise<readonly { id: string; name?: string }[]>;
+  listModels(providerId: string): Promise<readonly LlmModelLike[]>;
 }
+
+/** 图片输入能力的缓存时长：目录很少变，但换模型/改配置后要能尽快反映 */
+const IMAGE_SUPPORT_TTL_MS = 5 * 60_000;
 
 export class ModelResolver {
   private readonly prefs: PrefsStore;
@@ -31,6 +42,8 @@ export class ModelResolver {
   private readonly ctx: Context;
   private readonly config: ImQQBotConfig;
   private readonly logger?: Logger;
+  /** 模型 key（provider/model）→ 是否声明 image 输入（带时间戳，过期重查） */
+  private readonly imageSupport = new Map<string, { value: boolean; at: number }>();
 
   constructor(
     ctx: Context,
@@ -216,6 +229,42 @@ export class ModelResolver {
     }
 
     return this.settings.readProviders();
+  }
+
+  /**
+   * 模型是否声明了 image 输入。
+   *
+   * 只认宿主**显式声明**（inputModalities 含 image）；未声明按不支持处理。
+   * 入站图片只在明确支持时才注入图片块 —— 对未声明模态的模型 DSH 不会把图片
+   * 块降级成占位文本，而是原样交给适配器（纯文本适配器直接 UNSUPPORTED_CONTENT）。
+   */
+  async supportsImageInput(route: ModelRoute | undefined): Promise<boolean> {
+    if (route === undefined || route.model.trim() === '') return false;
+    const key = `${route.provider}/${route.model}`;
+    const now = Date.now();
+    const cached = this.imageSupport.get(key);
+    if (cached !== undefined && now - cached.at < IMAGE_SUPPORT_TTL_MS) return cached.value;
+
+    let value = false;
+    try {
+      const llm = this.getLlmService();
+      if (llm !== undefined) {
+        const models = await llm.listModels(route.provider);
+        const model = models.find((entry) => entry.id === route.model);
+        value = model?.inputModalities?.includes('image') === true;
+      }
+    } catch (err) {
+      this.logger?.debug(`ModelResolver: 读取 ${key} 的输入模态失败: ${err instanceof Error ? err.message : String(err)}`);
+      value = false;
+    }
+    this.imageSupport.set(key, { value, at: now });
+    // 只在首次判定/判定翻转时留一行 info：这是「QQ 图片为什么只给了路径」的唯一线索
+    if (cached === undefined || cached.value !== value) {
+      this.logger?.info(value
+        ? `im-qqbot: 模型 ${key} 声明了 image 输入 —— QQ 图片将作为图片块注入上下文`
+        : `im-qqbot: 模型 ${key} 未声明 image 输入 —— QQ 图片只注入本地路径（可在 QQ 里用 /model 换成支持图片的模型）`);
+    }
+    return value;
   }
 
   // ── 私有方法 ──

@@ -200,7 +200,8 @@ Resolution strategy: in-process reuse → persisted resume → fresh create.
 - **Preset support** — mount presets (toolkits, prompts, etc.) via the `agent-presets` service
 - **Idle eviction** — idle Agents are disposed after timeout to prevent leaks (proactive push still resolves the peer from the session mapping)
 - **Markdown output** — replies sent as Markdown with code-block/table-aware chunking
-- **Image understanding** — supports `qqbot_describe_image` vision to analyze images sent by users
+- **Image understanding** — when the active model declares image input, QQ images (including stickers) are injected into context as image blocks; text-only models still get the local path and can use `qqbot_describe_image` (configure `vision`)
+- **Emoji** — QQ faces are injected by the name carried in the `ext` payload (e.g. `【表情: 发呆】`); when QQ provides no name the tag is dropped instead of injecting an "unknown emoji" placeholder
 - **File sending** — supports `qqbot_send_file` to send local files to users (path allowlist enabled by default)
 - **Question interaction** — supports `ask_user_question` with inline keyboard buttons (mutually exclusive) or numbered replies, one question at a time with timeout
 - **Approval confirmation** — supports `approval/request` to ask for user confirmation on critical actions via allow/deny buttons

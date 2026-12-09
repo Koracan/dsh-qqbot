@@ -21,11 +21,12 @@ import {
   type DownloadedFile,
   type MediaKind,
 } from './attachment.ts';
-import { clearGroupHistory } from '../features/history-store.ts';
+import { clearGroupHistory, getHistoryStore, historyGroupKey } from '../features/history-store.ts';
 import { conversationKey, type ConversationEntry } from '../features/conversation-buffer.ts';
 import type { ReplyPolicy } from '../features/reply-policy.ts';
 import { readMergedMessages, renderAttributedLine } from './merged-messages.ts';
 import { senderLabel } from './sender.ts';
+import { resolveFaceTags } from '../features/face-tags.ts';
 import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-notice.ts';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 
@@ -87,6 +88,38 @@ interface ProcessedAttachment {
   size?: number;
 }
 
+/** 图片块引用（经 dsh-llm 的 ImageBlock 间接引用附件类型，避免直接依赖 dsh-attachment） */
+export type ImageAttachmentRef = Extract<ContentBlock, { type: 'image' }>['attachment'];
+
+/**
+ * 入站图片注入能力（gateway 注入；缺省 = 只给本地路径，不注入图片块）。
+ *
+ * 只有当前会话模型**显式声明 image 输入**时才注入：DSH 的请求装配会把「明确
+ * 不支持图片」的模型降级成占位文本，但对未声明模态的模型不做兜底，图片块会
+ * 一路打到适配器并报 UNSUPPORTED_CONTENT。
+ */
+export interface InboundImageVision {
+  /** 当前会话模型是否声明了 image 输入 */
+  acceptsImages(scope: ChatScope, peerId: string): Promise<boolean>;
+  /** 把本地图片落进附件服务并返回引用；读不到/格式不支持/超限的会被跳过 */
+  inject(paths: readonly string[]): Promise<readonly ImageAttachmentRef[]>;
+}
+
+/** 组装结果：正文 + 本轮要注入的图片（本地绝对路径，按时间先后） */
+interface AssembledBody {
+  text: string;
+  images: string[];
+}
+
+/** 一条历史消息：渲染好的行 + 它自己携带的图片 */
+interface HistoryLine {
+  text: string;
+  images: string[];
+}
+
+/** 正文里「带了图」的轻量标记（多张只出现一次，图片本体走图片块） */
+const IMAGE_TAG = '[图片]';
+
 // ── 主处理函数 ──
 
 /**
@@ -117,6 +150,7 @@ export async function handleInbound(
   logger: Logger,
   policy: ReplyPolicy,
   inputs?: QqInputRegistry,
+  vision?: InboundImageVision,
 ): Promise<void> {
   const msg = ctx.message as unknown as ProcessedMessage;
   const mwState = ctx.state as MiddlewareState;
@@ -174,6 +208,8 @@ export async function handleInbound(
           ...(entry.senderName === undefined ? {} : { senderName: entry.senderName }),
           content,
           timestamp: Date.now(),
+          // 图片本体留给唤醒时注入（能不能注入取决于模型，见 resolveContextImages）
+          images: imagePathsOfAttachments(entry.attachments, mwState.downloadedFiles),
         });
       }
       logger.info(`scored: 整批不值得接话 → 进缓冲 (n=${candidates.length}) key=${bufferKey}`);
@@ -190,15 +226,18 @@ export async function handleInbound(
   // ── 组装 agentBody（下载结果经 mwState.downloadedFiles 提供） ──
   // 先 peek 再在真正投递后清空：组装失败（空消息）时不能把历史丢掉
   const bufferedHistory = useSelfBuffer ? policy.buffer.peek(bufferKey) : undefined;
-  const agentBody = assembleAgentBody(msg, mwState, scope, logger, bufferedHistory);
+  const groupKey = scope === 'group' && msg.groupOpenid !== undefined
+    ? historyGroupKey(config.appId, msg.groupOpenid)
+    : undefined;
+  const assembled = assembleAgentBody(msg, mwState, scope, logger, bufferedHistory, groupKey);
 
-  if (!agentBody) return;
+  if (!assembled) return;
 
   if (bufferedHistory !== undefined && bufferedHistory.length > 0) {
     policy.buffer.clear(bufferKey);
   }
 
-  logger.info(`Processing: scope=${scope} peerId=${peerId} body="${agentBody.slice(0, 200)}"`);
+  logger.info(`Processing: scope=${scope} peerId=${peerId} body="${assembled.text.slice(0, 200)}"`);
 
   // ── 获取或创建会话 ──
   let record;
@@ -223,7 +262,8 @@ export async function handleInbound(
   }
 
   // ── 构建 UserMessage → followup / steer ──
-  const content: ContentBlock[] = [{ type: 'text' as const, text: agentBody }];
+  const content: ContentBlock[] = [{ type: 'text' as const, text: assembled.text }];
+  content.push(...await resolveContextImages(assembled.images, vision, scope, peerId, logger));
 
   const message = createUserMessage({
     content,
@@ -264,7 +304,7 @@ export async function handleInbound(
 // ══════════════════════════════════════════════════════════════
 
 /**
- * 组装 agentBody — AI 实际看到的完整上下文
+ * 组装一轮上下文 — AI 实际看到的正文 + 需要随正文注入的图片
  */
 function assembleAgentBody(
   msg: ProcessedMessage,
@@ -272,7 +312,8 @@ function assembleAgentBody(
   scope: ChatScope,
   logger: Logger,
   buffered?: ConversationEntry[],
-): string | null {
+  groupKey?: string,
+): AssembledBody | null {
   const isGroup = scope === 'group';
   const wasMentioned = state.mention?.wasMentioned ?? false;
 
@@ -295,13 +336,31 @@ function assembleAgentBody(
 
   const base = dynamicCtx ? `${dynamicCtx}${userMessage}` : userMessage;
 
+  // 当前消息的图片：引用里的图更新（更早），排在最前面；合并时 survivor 的
+  // attachments 已并入整批附件，所以这一份就是本轮全部的图。
+  const currentImages = [
+    ...imagePathsOfQuote(state.quote, state.downloadedQuoteFiles),
+    ...imagePathsOfAttachments(msg.attachments, state.downloadedFiles),
+  ];
+
   // 自建缓冲（all / scored）自带「自上次唤醒至今」的语义，不受 @ 约束
   if (buffered !== undefined) {
-    const lines = buffered.map((entry) => `[${senderLabel(entry.senderName, entry.senderId)}] ${entry.content}`);
-    return wrapWithHistory(base, lines);
+    const lines = buffered.map((entry) => historyLine(
+      `[${senderLabel(entry.senderName, entry.senderId)}] ${entry.content}`,
+      entry.images ?? [],
+    ));
+    return {
+      text: wrapWithHistory(withImageTag(base, currentImages), lines.map((line) => line.text)),
+      images: [...lines.flatMap((line) => line.images), ...currentImages],
+    };
   }
 
-  return buildAgentBody(base, state.history, isGroup, wasMentioned);
+  const historyLines = isGroup && wasMentioned ? sdkHistoryLines(state.history, groupKey) : [];
+  const currentText = withImageTag(base, currentImages);
+  return {
+    text: wrapWithHistory(currentText, historyLines.map((line) => line.text)),
+    images: [...historyLines.flatMap((line) => line.images), ...currentImages],
+  };
 }
 
 /**
@@ -354,7 +413,9 @@ function buildUserContent(msg: ProcessedMessage, state: MiddlewareState, logger:
 function buildQuotePart(quote?: ResolvedQuote): string {
   if (!quote?.text && !quote?.entry?.content) return '';
 
-  const quoteText = quote.text || quote.entry?.content || 'Original content unavailable';
+  // 引用原文来自 QQ 推送的 msg_elements，可能带未清洗的表情标签（表情中间件
+  // 只处理当前消息的 content）；这里再解析一次，避免整串 <faceType=...> 进上下文。
+  const quoteText = resolveFaceTags(quote.text || quote.entry?.content || 'Original content unavailable');
 
   return `[Quoted message begins]\n${quoteText}\n[Quoted message ends]\n[Current message]\n`;
 }
@@ -460,31 +521,38 @@ function renderMediaLine(
 }
 
 /**
- * Layer 5: 最终 agentBody 拼合
+ * Layer 5: SDK 历史缓冲（mention 模式）→ 历史行 + 各自携带的图片
+ *
+ * 图片按 messageId 从历史存储的图片索引里取：historyBuffer 记录正文时附件还
+ * 没下载，图片是附件中间件随后补上的（见 middleware/attachment.ts）。
  */
-function buildAgentBody(
-  base: string,
+function sdkHistoryLines(
   history: HistoryEntry[] | undefined,
-  isGroup: boolean,
-  wasMentioned: boolean,
-): string {
-  if (!isGroup || !wasMentioned || !history || history.length === 0) {
-    return base;
-  }
-
-  const historyLines = history.map(h => {
-    const name = h.senderName ?? shortSenderId(h.senderId);
-    return `[${name} (${h.senderId})] ${h.content}`;
+  groupKey: string | undefined,
+): HistoryLine[] {
+  if (history === undefined || history.length === 0) return [];
+  const store = getHistoryStore();
+  return history.map((entry) => {
+    const name = entry.senderName ?? shortSenderId(entry.senderId);
+    const images = groupKey === undefined ? [] : store.mediaOf(groupKey, entry.messageId);
+    return historyLine(`[${name} (${entry.senderId})] ${entry.content}`, images);
   });
+}
 
-  return [
-    '[Chat history begins]',
-    ...historyLines,
-    '',
-    '[Chat history ends]',
-    '[Current message]',
-    base,
-  ].join('\n');
+/** 一条历史行：内容 + 图片标记（图片本体由调用方汇总成图片块） */
+function historyLine(text: string, images: readonly string[]): HistoryLine {
+  return { text: withImageTag(text, images), images: [...images] };
+}
+
+/**
+ * 给一行正文补「带了图」的标记。
+ *
+ * 只标一次：正文里已经带了 [图片]（buildAttachmentTags 生成、或缓冲里的旧内容）
+ * 就不重复追加 —— 图片本体走图片块，标记只是让模型知道「这句话配了图」。
+ */
+function withImageTag(text: string, images: readonly string[]): string {
+  if (images.length === 0 || text.includes(IMAGE_TAG)) return text;
+  return text.length === 0 ? IMAGE_TAG : `${text} ${IMAGE_TAG}`;
 }
 
 /** 用已渲染好的历史行拼最终 agentBody（自建缓冲路径：不要求 @） */
@@ -568,6 +636,80 @@ function buildAttachmentTags(attachments?: RawAttachment[]): string {
   }
 
   return tags.join(' ');
+}
+
+/**
+ * 按文件名把下载结果对回附件清单，取出图片的本地路径（按清单顺序）。
+ *
+ * 下载失败 / 超限 / 非图片的附件不会出现在结果里 —— 那些仍在 buildDynamicCtx
+ * 的媒体行里保留 URL 兜底，不会静默丢掉。
+ */
+function downloadedImagePaths(
+  filenames: readonly string[],
+  downloaded: readonly DownloadedFile[] | undefined,
+): string[] {
+  if (downloaded === undefined || downloaded.length === 0) return [];
+  const byFilename = new Map(downloaded.map((file) => [file.filename, file]));
+  const paths: string[] = [];
+  for (const filename of filenames) {
+    const file = byFilename.get(filename);
+    if (file !== undefined && file.contentType === 'image') paths.push(file.localPath);
+  }
+  return paths;
+}
+
+/** 当前消息（或合并批次）里的图片本地路径 */
+function imagePathsOfAttachments(
+  attachments: readonly RawAttachment[] | undefined,
+  downloaded: readonly DownloadedFile[] | undefined,
+): string[] {
+  const filenames = (attachments ?? [])
+    .filter((att) => classifyContentType(att.content_type) === 'image')
+    .map((att) => att.filename);
+  return downloadedImagePaths(filenames, downloaded);
+}
+
+/** 引用消息里的图片本地路径（引用附件是 camelCase 投影） */
+function imagePathsOfQuote(
+  quote: ResolvedQuote | undefined,
+  downloaded: readonly DownloadedFile[] | undefined,
+): string[] {
+  const filenames = (quote?.attachments ?? [])
+    .filter((att) => classifyContentType(att.contentType) === 'image' && att.filename !== undefined)
+    .map((att) => att.filename as string);
+  return downloadedImagePaths(filenames, downloaded);
+}
+
+/**
+ * 把本轮图片注入成图片块。
+ *
+ * 只有模型明确声明 image 输入时才注入；否则保持现在的「本地路径提示」，让模型
+ * 自己决定要不要调 qqbot_describe_image。注入失败不影响消息投递。
+ */
+async function resolveContextImages(
+  paths: readonly string[],
+  vision: InboundImageVision | undefined,
+  scope: ChatScope,
+  peerId: string,
+  logger: Logger,
+): Promise<ContentBlock[]> {
+  if (vision === undefined || paths.length === 0) return [];
+
+  // 同一张图可能被引用/转发多次：去重后保持出现顺序（先历史、后当前）
+  const unique = [...new Set(paths)];
+  try {
+    if (!await vision.acceptsImages(scope, peerId)) {
+      logger.debug(`im-qqbot: 当前模型未声明 image 输入，图片只给本地路径 key=${scope}:${peerId}`);
+      return [];
+    }
+    const refs = await vision.inject(unique);
+    if (refs.length === 0) return [];
+    logger.debug(`im-qqbot: 注入图片块 ${refs.length}/${unique.length} 张 key=${scope}:${peerId}`);
+    return refs.map((ref): ContentBlock => ({ type: 'image', attachment: ref }));
+  } catch (err) {
+    logger.warn(`im-qqbot: 图片注入失败（本轮退化为本地路径提示）: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
 }
 
 function formatFileSize(bytes: number): string {

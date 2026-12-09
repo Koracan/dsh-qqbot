@@ -67,8 +67,13 @@ const DESCRIPTION =
   + 'instruction (e.g. "transcribe all text", "extract the table as CSV", "translate the text '
   + 'into Chinese") instead of relying on the generic default.';
 
-/** 图片 magic bytes 嗅探 → 标准 MIME（不信声明，安全底线） */
-function sniffImageMediaType(bytes: Uint8Array): ImageMediaType | null {
+/**
+ * 图片 magic bytes 嗅探 → 标准 MIME（不信声明，安全底线）。
+ *
+ * media/image-context.ts 也用它：入站图片注入前必须按真实格式校验，
+ * 宿主的附件服务只认 png/jpeg/webp/gif。
+ */
+export function sniffImageMediaType(bytes: Uint8Array): ImageMediaType | null {
   if (bytes.length < 12) return null;
   // PNG: 89 50 4E 47
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';

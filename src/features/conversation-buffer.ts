@@ -20,6 +20,14 @@ export interface ConversationEntry {
   content: string;
   /** 时间戳（ms） */
   timestamp: number;
+  /**
+   * 这条消息携带的图片（本地绝对路径，按出现顺序）。
+   *
+   * 图片是否真能注入取决于当前模型是否声明 image 输入，见
+   * transport/inbound.ts 的 resolveContextImages —— 这里只负责把「谁发的图」
+   * 留住，否则被跳过（没进 agent）的消息里的图就彻底丢了。
+   */
+  images?: string[];
 }
 
 /** 每个 peer 的最大缓冲条数（超出丢最旧的） */

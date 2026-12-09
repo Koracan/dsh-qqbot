@@ -9,6 +9,7 @@ import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import type { GatewayDisconnect, InteractionEvent, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { SessionManager, type DshAgentRegistry } from '../session/index.ts';
 import { handleInbound, createOutboundHandler, createTurnTracker } from '../transport/index.ts';
+import type { InboundImageVision } from '../transport/inbound.ts';
 import { QqInputRegistry, inputOriginTtlMs } from '../transport/qq-input-origin.ts';
 import { parseStreamFrame } from '../transport/events.ts';
 import { ReplyLimiter } from '../transport/reply-limiter.ts';
@@ -37,6 +38,7 @@ import type { MediaSenderLike } from '../media/send-media.ts';
 import { setupMiddlewares } from './middleware-setup.ts';
 import { startMediaCleanup } from '../media/media-cleaner.ts';
 import { ensureVisionInputModal } from '../media/vision-tool.ts';
+import { createImageInjector, type ImageAttachmentStoreLike } from '../media/image-context.ts';
 import { DeliverablesDeliverer } from '../transport/deliverables.ts';
 
 /**
@@ -112,6 +114,18 @@ export async function bootstrapGateway(
   const policy = createReplyPolicy(config, logger);
   logger.info(`im-qqbot: 回复粒度 = ${policy.mode}`);
 
+  // ── 入站图片注入：模型声明 image 输入时，把下载下来的图片作为图片块注入上下文 ──
+  // attachments 服务惰性取用（宿主可能晚于本插件就绪）；落库失败只降级为本地路径提示。
+  const imageInjector = createImageInjector({
+    resolveStore: () => tryGetService<ImageAttachmentStoreLike>(ctx, 'attachments'),
+    logger,
+    maxBytes: config.vision.maxBytes,
+  });
+  const inboundVision: InboundImageVision = {
+    acceptsImages: (scope, peerId) => manager.supportsImageInput(scope, peerId),
+    inject: (paths) => imageInjector.inject(paths),
+  };
+
   // ── 入站：经过中间件链后的消息交给 dsh agent ──
   bot.on('message', async (mCtx: MiddlewareContext) => {
     const msg = mCtx.message;
@@ -120,7 +134,7 @@ export async function bootstrapGateway(
     if (config.debug) {
       logger.debug(`← message (post-middleware): ${JSON.stringify(msg, null, 2).slice(0, 500)}`);
     }
-    await handleInbound(mCtx, manager, config, logger, policy, qqInputs);
+    await handleInbound(mCtx, manager, config, logger, policy, qqInputs, inboundVision);
   });
 
   // ── 出站：dsh session/event → QQ 消息 ──

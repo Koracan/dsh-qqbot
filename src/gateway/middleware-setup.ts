@@ -24,6 +24,7 @@ import type { SessionManager } from '../session/index.ts';
 import type { Logger } from '../types.ts';
 import { buildCommandList } from '../commands/index.ts';
 import { attachmentProcessor } from '../middleware/attachment.ts';
+import { faceTagResolver } from '../middleware/face-tags.ts';
 import { questionAnswer } from '../middleware/question-answer.ts';
 import { createMessageHandlingMiddleware } from '../middleware/message-handling.ts';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.ts';
@@ -90,7 +91,13 @@ export function setupMiddlewares(
     })(ctx, next);
   });
 
-  // 4. 群历史缓冲 — 放在门控之前，确保所有消息（含未 @bot）都计入上下文
+  // 4. 表情标签 → 可读文本。
+  //    必须早于 historyBuffer：历史在消息到达时就把正文记进缓冲，晚一步表情
+  //    标签就会以原始 <faceType=...> 形态留在历史里（且清洗器会把它写成
+  //    「未知表情」占位符）。
+  bot.use(faceTagResolver({ logger, debug: config.debug }));
+
+  // 5. 群历史缓冲 — 放在门控之前，确保所有消息（含未 @bot）都计入上下文
   //    store 走共享单例（getHistoryStore），groupKey 带 appId 前缀，供回复后清空
   bot.use(historyBuffer({
     limit: config.historyLimit,
@@ -103,12 +110,14 @@ export function setupMiddlewares(
     },
   }));
 
-  // 5. 群聊 @bot 门控
+  // 6. 群聊 @bot 门控
   bot.use(mention);
 
-  // 6. 内容清洗（去 @marker、表情标签、多余空白）
+  // 7. 内容清洗（去 @marker、多余空白）。
+  //    parseFaceTags 关闭：表情已在第 4 道解析完，剩下认不出的标签直接剥掉，
+  //    不能让 SDK 写成「【表情: 未知表情】」这种会被模型当真话的占位符。
   bot.use(contentSanitizer({
-    parseFaceTags: true,
+    parseFaceTags: false,
   }));
 
   // 7. 三层限流（sender / group / global）
