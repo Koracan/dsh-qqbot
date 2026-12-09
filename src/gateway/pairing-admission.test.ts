@@ -18,11 +18,11 @@ afterEach(() => {
   profile.dir = undefined;
 });
 
-function fixture() {
+function fixture(overrides: Record<string, unknown> = {}) {
   profile.dir = mkdtempSync(join(tmpdir(), 'qq-pair-admission-'));
   const config = ConfigSchema({ appId: '12345', appSecret: 'fixture', access: {
     c2cMode: 'allowlist', c2cAllow: [], groupMode: 'allowlist', groupAllow: [], commandMode: 'disabled',
-  } });
+  }, ...overrides });
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const store = new MemberStore(join(profile.dir, 'data'), config.appId);
   let now = Date.now();
@@ -163,5 +163,55 @@ describe('pairing before conversation admission', () => {
     await f.receive(code, { group: true, mentioned: true });
     expect(readProfileAccess(undefined, profile.dir).groupAllow).toEqual(['team']);
     expect(f.agent).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * 群消息的 @ 门控必须跟着回复粒度走。
+ *
+ * mention 模式：非 @ 消息在链首就被 ctx.stop()，不进入入站处理（省 token）。
+ * all / scored 模式：必须放行（SDK 的 passthrough），否则闲聊根本到不了
+ * handleInbound——打分器看不到可打分的内容，累积缓冲永远是空的，
+ * 「自上次唤醒至今」的历史注入也就永远不会发生。
+ */
+describe('群消息 @ 门控跟随 replyMode', () => {
+  const open = { c2cMode: 'open', groupMode: 'open', c2cAllow: [], groupAllow: [], commandMode: 'disabled' };
+
+  it('replyMode=mention：非 @ 群消息被拦下，不进 Agent', async () => {
+    const f = fixture({ replyMode: 'mention', requireMention: true, access: open });
+
+    const ctx = await f.receive('今天天气不错', { group: true, mentioned: false });
+
+    expect(f.agent).not.toHaveBeenCalled();
+    expect(ctx.stopped).toBe(true);
+    expect(ctx.stopReason).toBe('mention-gate:no_mention');
+  });
+
+  it('replyMode=scored：非 @ 群消息放行到入站处理，由打分器裁决', async () => {
+    const f = fixture({ replyMode: 'scored', requireMention: true, access: open });
+
+    const ctx = await f.receive('今天天气不错', { group: true, mentioned: false });
+
+    expect(f.agent).toHaveBeenCalledOnce();
+    expect(ctx.stopped).toBe(false);
+    // 放行不等于要回：门控仍然如实标记「没 @」
+    expect((ctx.state.mention as { wasMentioned?: boolean } | undefined)?.wasMentioned).toBe(false);
+  });
+
+  it('replyMode=scored：@ 了的群消息照常放行且标记 wasMentioned', async () => {
+    const f = fixture({ replyMode: 'scored', requireMention: true, access: open });
+
+    const ctx = await f.receive('今天天气不错', { group: true, mentioned: true });
+
+    expect(f.agent).toHaveBeenCalledOnce();
+    expect((ctx.state.mention as { wasMentioned?: boolean } | undefined)?.wasMentioned).toBe(true);
+  });
+
+  it('replyMode=all：非 @ 群消息同样放行', async () => {
+    const f = fixture({ replyMode: 'all', requireMention: true, access: open });
+
+    await f.receive('今天天气不错', { group: true, mentioned: false });
+
+    expect(f.agent).toHaveBeenCalledOnce();
   });
 });

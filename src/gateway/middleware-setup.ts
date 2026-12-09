@@ -5,6 +5,7 @@
  * 中间件负责过滤与上下文富化；最终消息统一由 bot.on('message') 处理转发。
  */
 import type { QQBot } from '@tencent-connect/qqbot-nodejs';
+import { resolveReplyMode } from '../config.ts';
 import {
   errorHandler,
   messageFilter,
@@ -40,7 +41,19 @@ export function setupMiddlewares(
   // 2. 消息过滤：bot 回声 + 消息去重
   bot.use(messageFilter({ skipSelfEcho: false }));
 
-  const mention = mentionGate({ requireMentionInGroup: config.requireMention });
+  // 群消息的 @ 门控。
+  //
+  // mention 模式：非 @ 的群消息直接 ctx.stop() 掉，不进入入站处理。
+  // all / scored 模式：必须 **passthrough** —— 走完中间件链但标记
+  // `state.mention.shouldAnswer = false`，交给 handleInbound 自己裁决。
+  // 否则 SDK 会在链首就把闲聊掐掉：打分器永远看不到这些消息，
+  // 累积缓冲永远是空的，历史注入也就无从谈起（scored 模式等于退化成
+  // 「只回 @ 且在缓冲里什么都攒不到」）。SDK 文档里明确为这种用法留了
+  // passthrough。
+  const mention = mentionGate({
+    requireMentionInGroup: config.requireMention,
+    passthrough: resolveReplyMode(config) !== 'mention',
+  });
   const limit = rateLimiter();
 
   // 有效网页邀请是加白入口，必须先于访问控制；普通消息仍走下方策略。
