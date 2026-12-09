@@ -142,8 +142,14 @@ export async function handleInbound(
       wasMentioned: mwState.mention?.wasMentioned ?? false,
     }];
 
-    const verdicts = await Promise.all(candidates.map(async (entry) => (
-      scorer.score({ text: entry.content, mentioned: entry.wasMentioned })
+    // 连续对话状态必须按到达顺序推进：合并批次里第二个人说话，就已经打断上一轮
+    const followingUp = candidates.map((entry) => policy.dialog.observeIncoming(bufferKey, entry.senderId));
+    const verdicts = await Promise.all(candidates.map(async (entry, index) => (
+      scorer.score({
+        text: entry.content,
+        mentioned: entry.wasMentioned,
+        followingUp: followingUp[index] === true,
+      })
     )));
     // undefined = 打分器不可用：按「未知」放行，宁可多回一条也别漏接消息
     const worth = verdicts.some((verdict) => verdict === undefined || verdict.worth);

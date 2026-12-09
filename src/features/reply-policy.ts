@@ -20,6 +20,8 @@ import { createValueScorer, type ValueScorer } from './value-scorer.ts';
  */
 export class DialogTracker {
   private readonly replies = new Map<string, string[]>();
+  /** 连续对话状态：上一个说话的人，以及机器人在那之后有没有回话 */
+  private readonly continuity = new Map<string, { lastSpeakerId: string; botRepliedLast: boolean }>();
   private readonly limit: number;
 
   public constructor(limit = 20) {
@@ -28,6 +30,8 @@ export class DialogTracker {
 
   /** 记录一条已成功送达的机器人发言（空白内容忽略） */
   public noteBotReply(key: string, content: string): void {
+    // 机器人说了话（哪怕只是发了个文件）→ 当前对话人进入「已回复」状态
+    this.markBotReplied(key);
     const text = content.trim();
     if (text.length === 0) return;
     let list = this.replies.get(key);
@@ -53,6 +57,31 @@ export class DialogTracker {
   /** 清空某会话的记录 */
   public clear(key: string): void {
     this.replies.delete(key);
+    this.continuity.delete(key);
+  }
+
+  /**
+   * 记录一条入站消息，返回「这一条是否延续与同一个人的来回」。
+   *
+   * 需要同时满足：上一条说话的真人就是这个人、机器人在那之后回过话、
+   * 中间没有别的群友插话。只有这种连续对话里的追问才该加分——被打断之后
+   * 的「为什么」可能是在问别人，凭句式无从分辨。
+   */
+  public observeIncoming(key: string, senderId: string): boolean {
+    const previous = this.continuity.get(key);
+    const continuing = previous !== undefined
+      && previous.lastSpeakerId === senderId
+      && previous.botRepliedLast;
+    this.continuity.set(key, { lastSpeakerId: senderId, botRepliedLast: false });
+    return continuing;
+  }
+
+  /** 机器人刚发过言：把「已回过当前对话人」置位 */
+  private markBotReplied(key: string): void {
+    const previous = this.continuity.get(key);
+    // 还没人说过话就不算连续对话（避免机器人主动推送凭空开启一轮）
+    if (previous === undefined) return;
+    this.continuity.set(key, { ...previous, botRepliedLast: true });
   }
 }
 

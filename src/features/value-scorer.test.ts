@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import {
   containsBotName,
   createValueScorer,
+  FOLLOW_UP_BONUS,
   lexicalScore,
+  looksLikeFollowUp,
   NAMED_FLOOR,
   stripMentions,
   OTHER_MENTION_PENALTY,
@@ -182,5 +184,73 @@ describe('createValueScorer: botNames', () => {
     const result = await named.score({ text: '随便', mentioned: true });
 
     expect(result?.score).toBe(1);
+  });
+});
+
+describe('looksLikeFollowUp', () => {
+  it('承接词开头算追问', () => {
+    expect(looksLikeFollowUp('那这个呢')).toBe(true);
+    expect(looksLikeFollowUp('还有别的办法吗')).toBe(true);
+    expect(looksLikeFollowUp('所以你建议哪个')).toBe(true);
+  });
+
+  it('语气词收尾算追问', () => {
+    expect(looksLikeFollowUp('为什么要这样呢')).toBe(true);
+    expect(looksLikeFollowUp('这样对吗')).toBe(true);
+  });
+
+  it('省略主语的极短问句算追问', () => {
+    expect(looksLikeFollowUp('真的？')).toBe(true);
+    expect(looksLikeFollowUp('为啥?')).toBe(true);
+  });
+
+  it('完整陈述不算追问', () => {
+    expect(looksLikeFollowUp('我今天跑了一万米')).toBe(false);
+    expect(looksLikeFollowUp('帮我查下明天的天气')).toBe(false);
+    expect(looksLikeFollowUp('')).toBe(false);
+  });
+});
+
+/**
+ * 连续对话里的追问加分：状态由 DialogTracker 判定，打分器只负责按
+ * followingUp 加 FOLLOW_UP_BONUS。同样的句子，打断过的对话里不该加分。
+ */
+describe('createValueScorer: 连续对话追问加分', () => {
+  const followUp = '那这个呢';
+
+  it('同一人连续追问 → 越过 0.8 门槛', async () => {
+    const scorer = createValueScorer({ enabled: false, threshold: 0.8 });
+
+    const result = await scorer.score({ text: followUp, followingUp: true });
+
+    expect(result?.score).toBeGreaterThanOrEqual(0.8);
+    expect(result?.worth).toBe(true);
+  });
+
+  it('同一句话但对话被打断 → 不加分，够不上门槛', async () => {
+    const scorer = createValueScorer({ enabled: false, threshold: 0.8 });
+
+    const result = await scorer.score({ text: followUp, followingUp: false });
+
+    expect(result?.score).toBeLessThan(0.8);
+    expect(result?.worth).toBe(false);
+  });
+
+  it('连续对话里换了新话题 → 短语式加分不触发', async () => {
+    const scorer = createValueScorer({ enabled: false, threshold: 0.8 });
+
+    const result = await scorer.score({ text: '我今天跑了一万米', followingUp: true });
+
+    expect(result?.source).toBe('lexical');
+    expect(result?.score).toBeLessThan(0.8);
+  });
+
+  it('加分量就是 FOLLOW_UP_BONUS（不被其他项掩盖）', async () => {
+    const scorer = createValueScorer({ enabled: false, threshold: 0.8 });
+
+    const plain = await scorer.score({ text: followUp });
+    const boosted = await scorer.score({ text: followUp, followingUp: true });
+
+    expect((boosted?.score ?? 0) - (plain?.score ?? 0)).toBeCloseTo(FOLLOW_UP_BONUS, 5);
   });
 });
