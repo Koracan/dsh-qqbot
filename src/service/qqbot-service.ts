@@ -19,10 +19,6 @@ import type { Logger, ReplyTarget } from '../types.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { chunkMarkdownText } from '../transport/chunker.ts';
-import { chunkMarkdownText } from '../transport/chunker.ts';
-import { chunkMarkdownText } from '../transport/chunker.ts';
-import { chunkMarkdownText } from '../transport/chunker.ts';
-
 /** 富媒体发送结果（file_uuid + 可选消息 id） */
 export interface QQBotSendResult {
   fileUuid: string;

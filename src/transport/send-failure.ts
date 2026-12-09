@@ -104,7 +104,7 @@ export function modelFacingHint(failure: SendFailure): string {
     case 'passive_expired':
       return '消息未送达（QQ 被动回复窗口已过）。不要再尝试发送，直接结束本轮处理。';
     case 'rate_limited':
-      return '消息未送达（平台频控）。等待几秒后最多再试一次，不要连续重试。';
+      return '消息未送达（平台频控）。等待几秒后最多再试一次，不要再连续重试。';
     default:
       return '消息未送达。不要再尝试发送，直接结束本轮处理。';
   }

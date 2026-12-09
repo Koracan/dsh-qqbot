@@ -158,6 +158,46 @@ async function callVision(
   return text;
 }
 
+/** runVisionDescribe 的入参 */
+export interface RunVisionDescribeOptions {
+  /** 本地绝对路径或 http(s) URL */
+  image: string;
+  /** 精确指令；缺省用 vision.defaultPrompt */
+  prompt?: string;
+  signal: AbortSignal;
+  vision: VisionConfig;
+  llm: LlmRuntimeLike;
+  attachments: AttachmentStoreLike;
+}
+
+/** runVisionDescribe 的返回值（与工具 output schema 一致） */
+export interface VisionDescription {
+  text: string;
+  model: string;
+  image: string;
+  mimeType: ImageMediaType;
+  bytes: number;
+}
+
+/**
+ * 调视觉模型描述一张图片。
+ *
+ * 工具（qqbot_describe_image）与 qqbot 能力服务（service/qqbot-service.ts）
+ * 共用同一条路径：加载 → 嗅探 MIME → saveImage → llm.stream → 收文本。
+ * 抽成函数是为了让「工具」与「服务」两条入口不各写一遍。
+ */
+export async function runVisionDescribe(options: RunVisionDescribeOptions): Promise<VisionDescription> {
+  const { image, signal, vision, llm, attachments } = options;
+  const loaded = await loadImageBytes(image, vision.maxBytes, signal);
+  const ref = await attachments.saveImage({
+    data: loaded.data,
+    mediaType: loaded.mediaType,
+    name: /^https?:\/\//i.test(image) ? undefined : basename(image),
+  });
+  const text = await callVision(llm, vision, options.prompt ?? vision.defaultPrompt, ref, signal);
+  return { text, model: vision.model, image, mimeType: loaded.mediaType, bytes: loaded.data.length };
+}
+
 /** 展开 `~`/`~/`/`~\` 前缀 */
 function expandHomePath(path: string): string {
   if (path === '~') return homedir();
@@ -325,14 +365,16 @@ export function registerDescribeImageTool(ctx: Context, vision: VisionConfig, lo
         throw new Error('qqbot_describe_image: `image` must be a non-empty string');
       }
 
-      const loaded = await loadImageBytes(image, vision.maxBytes, exec.signal);
-      const ref = await attachments.saveImage({
-        data: loaded.data,
-        mediaType: loaded.mediaType,
-        name: /^https?:\/\//i.test(image) ? undefined : basename(image),
+      // 与 qqbot 能力服务共用同一条路径，避免两处各写一遍
+      const result = await runVisionDescribe({
+        image,
+        ...(prompt === undefined ? {} : { prompt }),
+        signal: exec.signal,
+        vision,
+        llm,
+        attachments,
       });
-      const text = await callVision(llm, vision, prompt ?? vision.defaultPrompt, ref, exec.signal);
-      return { text, model: vision.model, image, mimeType: loaded.mediaType, bytes: loaded.data.length };
+      return { ...result };
     },
   };
 

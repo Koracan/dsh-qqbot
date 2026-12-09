@@ -8,9 +8,10 @@
  * 浏览器认证由宿主施加；本模块只做业务校验。
  */
 import type { PairPurpose } from '../shared/pairing-protocol.ts';
-import { ACCOUNT_METHODS, RPC_ERROR_CODES } from '../shared/rpc-protocol.ts';
+import type { Context } from '@deepseek-ai/cordis';
+import { ACCOUNT_METHODS, ACCOUNT_RPC_ENDPOINT, RPC_ERROR_CODES } from '../shared/rpc-protocol.ts';
 import type { RpcMethodHandler, RpcResult } from '../rpc-carrier.ts';
-import { rpcFailure, rpcOk } from '../rpc-carrier.ts';
+import { registerPluginRpc, rpcFailure, rpcOk } from '../rpc-carrier.ts';
 import type { AccountAccessService } from './account-service.ts';
 
 function field(payload: Record<string, unknown>, name: string, empty = false): string {
@@ -23,6 +24,27 @@ function pairPurpose(payload: Record<string, unknown>): PairPurpose {
   const purpose = payload.purpose;
   if (purpose !== 'owner' && purpose !== 'allow-c2c' && purpose !== 'allow-group') throw new Error('认领用途无效');
   return purpose;
+}
+
+/**
+ * 注册账号端点到宿主 Connection 共享通道（`/api/dsh-qqbot/account`）。
+ *
+ * connection 服务缺席时静默跳过（CLI profile 照常加载），就绪/替换时
+ * 子 fiber 生命周期自动重挂——与 setup/index.ts 的注册方式一致。
+ *
+ * @param ctx - 插件 ctx
+ * @param service - 账号访问服务（配对码与名单）
+ * @param commands - 命令清单提供者。命令清单由 config 端点
+ *   （CONFIG_METHODS.commands）对外提供，account 端点只负责访问控制；
+ *   这里收下以保持 bootstrap 的装配形状，避免为「暂无消费者」再造一条 RPC 方法。
+ */
+export function registerAccountRoutes(
+  ctx: Context,
+  service: AccountAccessService,
+  commands?: () => unknown,
+): { dispose(): Promise<void> } {
+  void commands;
+  return registerPluginRpc(ctx, ACCOUNT_RPC_ENDPOINT, createAccountRpcHandler(service));
 }
 
 /**

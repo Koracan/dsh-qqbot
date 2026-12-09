@@ -65,7 +65,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     // 无限期等待用户扫码会阻塞 Host ready——Desktop 界面无法进入、
     // Web 的 URL 延迟输出。绑定编排（路由/呈现/生命周期）在
     // ensureCredentials 的同步阶段即完成，凭据就绪后由异步链接管。
-    void ensureCredentials(ctx, { logger, config: { ...config }, writer })
+    void ensureCredentials(ctx, { logger, config: { ...config } })
       .then(async (credentials): Promise<void> => {
         // null 包括：扫码取消、手动提交（已另行持久化）、流程失败
         if (!credentials) {
@@ -78,12 +78,12 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         // export 的配置语义，运行时写入会与解绑清理不对齐（解绑后 HMR
         // 重载的新 fiber 仍从 env 读到旧凭据，状态停留 bound）
         const persisted = await writer.saveCredentials(credentials);
-        if (persisted) {
+        if (persisted.ok) {
           // 写入 cordis.patch.yml 会触发 dsh 热更新，自动重新加载本插件。
           logger.info('配置已保存，等待热更新重新加载...');
           return;
         }
-        logger.warn('凭据未能持久化，本次进程将使用环境变量凭据启动（重启后需重新绑定）');
+        logger.warn(`凭据未能持久化（${persisted.error ?? '未知原因'}）—— 本次进程将使用环境变量凭据启动（重启后需重新绑定）`);
         // 本 fiber 已激活（ctx 有效），直接以凭据启动网关
         const resolved: ImQQBotConfig = {
           ...config,
@@ -105,7 +105,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   }
 
   // 已绑定：注册常驻路由（状态回显 + 手动编辑/更换凭据 + 配置编辑）
-  registerBoundCredentialRoutes(ctx, logger, appId, { ...config }, writer);
+  registerBoundCredentialRoutes(ctx, logger, appId);
 
   const resolvedConfig: ImQQBotConfig = { ...config, appId, appSecret };
   service.updateConfig(resolvedConfig);

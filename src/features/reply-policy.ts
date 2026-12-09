@@ -14,6 +14,48 @@ import type { Logger } from '../types.ts';
 import { ConversationBuffer } from './conversation-buffer.ts';
 import { createValueScorer, type ValueScorer } from './value-scorer.ts';
 
+/**
+ * 机器人发言记录 —— 追问判定（回合状态）与「引用的是机器人」识别都依赖它。
+ * 每个会话只保留最近若干条，避免无界增长。
+ */
+export class DialogTracker {
+  private readonly replies = new Map<string, string[]>();
+  private readonly limit: number;
+
+  public constructor(limit = 20) {
+    this.limit = limit > 0 ? limit : 20;
+  }
+
+  /** 记录一条已成功送达的机器人发言（空白内容忽略） */
+  public noteBotReply(key: string, content: string): void {
+    const text = content.trim();
+    if (text.length === 0) return;
+    let list = this.replies.get(key);
+    if (list === undefined) {
+      list = [];
+      this.replies.set(key, list);
+    }
+    list.push(text);
+    while (list.length > this.limit) list.shift();
+  }
+
+  /** 最近一条机器人发言 */
+  public lastBotReply(key: string): string | undefined {
+    const list = this.replies.get(key);
+    return list === undefined || list.length === 0 ? undefined : list[list.length - 1];
+  }
+
+  /** 最近的机器人发言（旧 → 新） */
+  public recentBotReplies(key: string): string[] {
+    return [...(this.replies.get(key) ?? [])];
+  }
+
+  /** 清空某会话的记录 */
+  public clear(key: string): void {
+    this.replies.delete(key);
+  }
+}
+
 /** 回复策略 */
 export interface ReplyPolicy {
   /** 生效的回复粒度 */
@@ -22,6 +64,8 @@ export interface ReplyPolicy {
   buffer: ConversationBuffer;
   /** 本地打分器（scored 模式使用；不可用时为 undefined → 退化为「全部回复」） */
   scorer?: ValueScorer;
+  /** 机器人发言记录（追问判定 / 「引用的是机器人」识别） */
+  dialog: DialogTracker;
 }
 
 /**
@@ -33,14 +77,15 @@ export interface ReplyPolicy {
 export function createReplyPolicy(config: ImQQBotConfig, logger: Logger): ReplyPolicy {
   const mode = resolveReplyMode(config);
   const buffer = new ConversationBuffer();
+  const dialog = new DialogTracker();
 
   if (mode !== 'scored') {
-    return { mode, buffer };
+    return { mode, buffer, dialog };
   }
 
   if (!config.scorer.enabled) {
     logger.warn('im-qqbot: replyMode=scored 但 scorer.enabled=false —— 退化为「所有消息都回复」');
-    return { mode, buffer };
+    return { mode, buffer, dialog };
   }
 
   const scorer = createValueScorer({
@@ -56,5 +101,5 @@ export function createReplyPolicy(config: ImQQBotConfig, logger: Logger): ReplyP
   // 后台预热：加载模型 + 预计算样例向量，不阻塞首条消息
   scorer.warmup();
 
-  return { mode, buffer, scorer };
+  return { mode, buffer, scorer, dialog };
 }

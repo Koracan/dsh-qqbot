@@ -6,9 +6,6 @@ import {
   OTHER_MENTION_PENALTY,
 } from './value-scorer.ts';
 import { checkModelAssets, defaultModelDir } from './local-embedder.ts';
-import { checkModelAssets, defaultModelDir } from './local-embedder.ts';
-import { checkModelAssets, defaultModelDir } from './local-embedder.ts';
-import { checkModelAssets, defaultModelDir } from './local-embedder.ts';
 
 describe('stripMentions', () => {
   it('剥掉 QQ 原生 mention 标记', () => {

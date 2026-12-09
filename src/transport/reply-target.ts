@@ -18,8 +18,6 @@ import type { CachedReplyId } from './msgid-cache.ts';
 import type { ReplyLimiter } from './reply-limiter.ts';
 import { ProactiveQuota, PROACTIVE_QUOTA_PER_MONTH } from './proactive-quota.ts';
 import { classifySendError, modelFacingHint } from './send-failure.ts';
-import { ProactiveQuota, PROACTIVE_QUOTA_PER_MONTH } from './proactive-quota.ts';
-import { classifySendError, modelFacingHint } from './send-failure.ts';
 
 /**
  * 显式 msgId 是否还在被动回复窗口内。

@@ -65,11 +65,23 @@ export function createSendMessageTool(service: QQBotService): Record<string, unk
     },
     async execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }): Promise<Record<string, unknown>> {
       const { text, target } = args as SendMessageArgs;
-      // 兼容单条调用（含旧版直接传字符串的写法）；数组是推荐写法。
-      const messages = typeof text === 'string' ? [text] : text;
-      if (!Array.isArray(messages) || messages.length === 0) {
-        throw new Error('qqbot_send_message: `text` must be a non-empty string or array of strings');
+      // 只接受数组。模型常把多条消息折叠成一条字符串（甚至 JSON.stringify 成
+      // '["a","b"]'），那样整段回复会被揉成一坨或连方括号一起发出去，
+      // 所以这里显式拒绝并给出可纠正的报错。
+      if (typeof text === 'string') {
+        const trimmed = text.trim();
+        if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+          throw new Error(
+            'qqbot_send_message: `text` was given a JSON-encoded string — pass the array itself, '
+            + 'not JSON.stringify(...) of it; a JSON-encoded string is rejected',
+          );
+        }
+        throw new Error('qqbot_send_message: `text` must be a non-empty array of strings (got a bare string)');
       }
+      if (!Array.isArray(text) || text.length === 0) {
+        throw new Error('qqbot_send_message: `text` must be a non-empty array of strings');
+      }
+      const messages = text;
       for (const [index, message] of messages.entries()) {
         if (typeof message !== 'string' || message.trim().length === 0) {
           throw new Error(`qqbot_send_message: \`text[${index}]\` must be a non-empty string`);

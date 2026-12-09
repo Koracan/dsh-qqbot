@@ -34,7 +34,8 @@ describe('classifySendError', () => {
       new Error('API Error [/v2/groups/xxx/messages]: 主动消息失败, 无权限'),
     );
     expect(failure.kind).toBe('proactive_quota');
-    expect(failure.hint).toContain('每月');
+    // 断言意图而非具体措辞：「本月/每月」都表达额度用尽
+    expect(failure.hint).toContain('主动消息额度');
   });
 
   it('识别「回复消息msg_id已过期」→ 被动窗口过了', () => {

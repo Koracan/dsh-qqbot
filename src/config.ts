@@ -68,6 +68,55 @@ export type { MessageHandlingMode } from './shared/message-handling-mode.ts';
  */
 export type ExternalTurnDelivery = 'off' | 'c2c' | 'all';
 
+/**
+ * 回复粒度。
+ * - mention：只回 @机器人的群消息（历史由 SDK 的 historyBuffer 提供）
+ * - all    ：回所有消息
+ * - scored ：回所有消息，但先过本地打分器；分数不够就不唤醒 agent，
+ *            被跳过的消息留在累积缓冲里，下次真正唤醒时作为完整上下文注入
+ */
+export type ReplyMode = 'mention' | 'all' | 'scored';
+
+/** 本地打分器配置（replyMode=scored 时生效） */
+export interface ScorerConfig {
+  /** 是否启用打分器的 KNN 增强（关闭则退化为纯词法打分） */
+  enabled: boolean;
+  /** 判定阈值：score >= threshold 才值得接话 */
+  threshold: number;
+  /** 最低置信度，低于该值不采用 KNN 结论 */
+  minConfidence: number;
+  /** bge 模型目录，留空走默认目录 */
+  modelDir: string;
+  /** 用户样例文件，留空使用内置样例 */
+  samplesFile: string;
+  /** 嵌入前截断长度 */
+  maxEmbedChars: number;
+}
+
+/** 日志落盘配置（dsh web 宿主控制台不可回溯，日志同时写文件） */
+export interface LoggingConfig {
+  /** 日志文件路径；留空 = {DSH_HOME}/logs/im-qqbot.log */
+  file?: string;
+  /** 单文件上限（MB），<= 0 表示不轮转 */
+  maxMB: number;
+  /** 保留的轮转份数 */
+  keep: number;
+  /** 是否把 debug 级日志也写盘 */
+  debug: boolean;
+}
+
+/**
+ * 解析生效的回复粒度。
+ *
+ * 显式 replyMode 优先；缺省时按历史语义从 requireMention 回退
+ * （要求 @ = mention，不要求 = all），保证旧配置升级后行为不变。
+ */
+export function resolveReplyMode(config: { replyMode?: ReplyMode; requireMention?: boolean }): ReplyMode {
+  const mode = config.replyMode;
+  if (mode === 'mention' || mode === 'all' || mode === 'scored') return mode;
+  return config.requireMention === false ? 'all' : 'mention';
+}
+
 /** 主动推送策略（定时任务等服务回合始终主动推送） */
 export interface ProactiveDeliveryConfig {
   externalTurns: ExternalTurnDelivery;
@@ -88,6 +137,13 @@ export interface ImQQBotConfig {
   cwd?: string;
   /** 是否启用群消息 @mention 门控 */
   requireMention: boolean;
+  /** 回复粒度：mention / all / scored */
+  replyMode: ReplyMode;
+  /**
+   * 是否把 agent 的收尾 message 自动发到聊天。
+   * false = 只有模型显式调用 qqbot_send_message 才对外发言。
+   */
+  autoReply: boolean;
   /** 群聊额外 system prompt */
   groupPrompt?: string;
   /** 私聊额外 system prompt */
@@ -121,6 +177,10 @@ export interface ImQQBotConfig {
   sendFile: SendFileConfig;
   /** 主动推送策略 */
   proactiveDelivery: ProactiveDeliveryConfig;
+  /** 本地打分器（replyMode=scored 时生效） */
+  scorer: ScorerConfig;
+  /** 日志落盘配置 */
+  logging: LoggingConfig;
 }
 
 /** 访问控制子 Schema（独立导出：config 路由的服务端校验复用） */
@@ -140,6 +200,10 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   preset: Schema.string().description('Agent preset id'),
   cwd: Schema.string().description('Agent working directory (default ~/.dsh-qqbot/workspace)'),
   requireMention: Schema.boolean().default(true).description('群聊是否需要@bot触发'),
+  replyMode: Schema.union(['mention', 'all', 'scored']).default('mention')
+    .description('回复粒度：mention=只回@机器人的消息，all=回所有消息，scored=本地打分器决定值不值得接话'),
+  autoReply: Schema.boolean().default(true)
+    .description('是否把 agent 的收尾 message 自动发到聊天（false=只有显式调用 qqbot_send_message 才发言）'),
   groupPrompt: Schema.string().description('群聊额外system prompt'),
   directPrompt: Schema.string().description('私聊额外system prompt'),
   textChunkLimit: Schema.number().default(4500).description('单条消息最大字符数'),
@@ -202,4 +266,30 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   }).default({
     externalTurns: 'c2c',
   }).description('主动推送策略（定时任务等服务回合始终推送）'),
+  scorer: Schema.object({
+    enabled: Schema.boolean().default(true).description('是否启用打分器的 KNN 增强（关闭则退化为纯词法打分）'),
+    threshold: Schema.number().default(0.5).description('判定阈值：score >= threshold 才值得接话'),
+    minConfidence: Schema.number().default(0.5).description('最低置信度，低于该值不采用 KNN 结论'),
+    modelDir: Schema.string().default('').description('bge 模型目录（留空走默认目录）'),
+    samplesFile: Schema.string().default('').description('用户样例文件（留空使用内置样例）'),
+    maxEmbedChars: Schema.number().default(500).description('嵌入前截断长度'),
+  }).default({
+    enabled: true,
+    threshold: 0.5,
+    minConfidence: 0.5,
+    modelDir: '',
+    samplesFile: '',
+    maxEmbedChars: 500,
+  }).description('本地打分器配置（replyMode=scored 时生效）'),
+  logging: Schema.object({
+    file: Schema.string().default('').description('日志文件路径（留空 = {DSH_HOME}/logs/im-qqbot.log）'),
+    maxMB: Schema.number().default(5).description('单文件上限(MB)，<=0 不轮转'),
+    keep: Schema.number().default(2).description('保留的轮转份数'),
+    debug: Schema.boolean().default(false).description('是否把 debug 级日志也写盘'),
+  }).default({
+    file: '',
+    maxMB: 5,
+    keep: 2,
+    debug: false,
+  }).description('日志落盘配置'),
 });

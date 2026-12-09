@@ -22,6 +22,10 @@ import {
   type MediaKind,
 } from './attachment.ts';
 import { clearGroupHistory } from '../features/history-store.ts';
+import { conversationKey, type ConversationEntry } from '../features/conversation-buffer.ts';
+import type { ReplyPolicy } from '../features/reply-policy.ts';
+import { readMergedMessages, renderAttributedLine } from './merged-messages.ts';
+import { senderLabel } from './sender.ts';
 import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-notice.ts';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 
@@ -111,7 +115,8 @@ export async function handleInbound(
   manager: SessionManager,
   config: ImQQBotConfig,
   logger: Logger,
-  inputs: QqInputRegistry,
+  policy: ReplyPolicy,
+  inputs?: QqInputRegistry,
 ): Promise<void> {
   const msg = ctx.message as unknown as ProcessedMessage;
   const mwState = ctx.state as MiddlewareState;
@@ -120,6 +125,43 @@ export async function handleInbound(
   const scope: ChatScope = msg.kind === 'group' ? 'group' : 'c2c';
   const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;
 
+  // ── 回复粒度门控（要求 3）──
+  // mention 模式沿用 SDK 的 historyBuffer；all / scored 用自建累积缓冲，
+  // 让「被判定为不值得接话、因而没有进入 agent」的消息，也能出现在
+  // 下次真正唤醒 agent 时的上下文里。
+  const bufferKey = conversationKey(scope, peerId);
+  const useSelfBuffer = policy.mode !== 'mention';
+  const scorer = policy.scorer;
+
+  // 打分只作用于群聊：私聊是一对一对话，没有「群里在闲聊」这回事
+  if (useSelfBuffer && policy.mode === 'scored' && scope === 'group' && scorer !== undefined) {
+    const candidates = readMergedMessages(mwState) ?? [{
+      senderId: msg.senderId,
+      ...(msg.senderName === undefined ? {} : { senderName: msg.senderName }),
+      content: (msg.content ?? '').trim(),
+      wasMentioned: mwState.mention?.wasMentioned ?? false,
+    }];
+
+    const verdicts = await Promise.all(candidates.map(async (entry) => (
+      scorer.score({ text: entry.content, mentioned: entry.wasMentioned })
+    )));
+    // undefined = 打分器不可用：按「未知」放行，宁可多回一条也别漏接消息
+    const worth = verdicts.some((verdict) => verdict === undefined || verdict.worth);
+
+    if (!worth) {
+      for (const entry of candidates) {
+        policy.buffer.append(bufferKey, {
+          senderId: entry.senderId,
+          ...(entry.senderName === undefined ? {} : { senderName: entry.senderName }),
+          content: entry.content,
+          timestamp: Date.now(),
+        });
+      }
+      logger.info(`scored: 整批不值得接话 → 进缓冲 (n=${candidates.length}) key=${bufferKey}`);
+      return;
+    }
+  }
+
   const replyTarget: ReplyTarget = {
     scope,
     targetId: peerId,
@@ -127,9 +169,15 @@ export async function handleInbound(
   };
 
   // ── 组装 agentBody（下载结果经 mwState.downloadedFiles 提供） ──
-  const agentBody = assembleAgentBody(msg, mwState, scope, logger);
+  // 先 peek 再在真正投递后清空：组装失败（空消息）时不能把历史丢掉
+  const bufferedHistory = useSelfBuffer ? policy.buffer.peek(bufferKey) : undefined;
+  const agentBody = assembleAgentBody(msg, mwState, scope, logger, bufferedHistory);
 
   if (!agentBody) return;
+
+  if (bufferedHistory !== undefined && bufferedHistory.length > 0) {
+    policy.buffer.clear(bufferKey);
+  }
 
   logger.info(`Processing: scope=${scope} peerId=${peerId} body="${agentBody.slice(0, 200)}"`);
 
@@ -165,7 +213,7 @@ export async function handleInbound(
 
   // 按宿主保证跨边界不变的 Message.id 登记 QQ 入站，出站据此认领回合归属
   //（不在 source 上写非契约字段，也不在 SessionRecord 上抢标记）。
-  inputs.register(String(message.id));
+  inputs?.register(String(message.id));
 
   // 插话模式且任务运行中 → steer 补充到当前任务；否则 followup 开新任务
   const interject = config.messageHandlingMode === 'interrupt' && record.agent.status === 'running';
@@ -204,23 +252,37 @@ function assembleAgentBody(
   state: MiddlewareState,
   scope: ChatScope,
   logger: Logger,
+  buffered?: ConversationEntry[],
 ): string | null {
   const isGroup = scope === 'group';
   const wasMentioned = state.mention?.wasMentioned ?? false;
 
-  const userContent = buildUserContent(msg, state, logger);
+  const merged = readMergedMessages(state);
+  // 合并批次：每条消息各自带署名，正文由清单渲染（survivor 的 content 已被覆盖，
+  // 但更可靠的是按清单重建，避免依赖中间件改写过的字符串）
+  const userContent = merged !== undefined
+    ? merged.map((entry) => renderAttributedLine(entry)).join('\n')
+    : buildUserContent(msg, state, logger);
 
   if (isEmptyMessage(userContent, msg.attachments, isGroup, wasMentioned)) return null;
 
   const quotePart = buildQuotePart(state.quote);
-  const userMessage = buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned);
+  // 合并批次每行已自带署名，不再套 survivor 的发送者标签（否则张冠李戴）
+  const userMessage = merged !== undefined
+    ? `${quotePart}${userContent}`
+    : buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned);
 
   const dynamicCtx = buildDynamicCtx(msg, state);
 
   const base = dynamicCtx ? `${dynamicCtx}${userMessage}` : userMessage;
-  const agentBody = buildAgentBody(base, state.history, isGroup, wasMentioned);
 
-  return agentBody;
+  // 自建缓冲（all / scored）自带「自上次唤醒至今」的语义，不受 @ 约束
+  if (buffered !== undefined) {
+    const lines = buffered.map((entry) => `[${senderLabel(entry.senderName, entry.senderId)}] ${entry.content}`);
+    return wrapWithHistory(base, lines);
+  }
+
+  return buildAgentBody(base, state.history, isGroup, wasMentioned);
 }
 
 /**
@@ -294,8 +356,8 @@ function buildUserMessage(
   }
 
   const mentionTag = wasMentioned ? ' (@you)' : '';
-  const displayName = senderName ?? shortSenderId(senderId);
-  const senderTag = `[${displayName} (${senderId})]`;
+  // 用短 id：openid 整段出现在注入里既占 token 又容易让模型照抄
+  const senderTag = `[${senderLabel(senderName, senderId)}]`;
   return `${quotePart}${senderTag} ${userContent}${mentionTag}`;
 }
 
@@ -396,6 +458,19 @@ function buildAgentBody(
     return `[${name} (${h.senderId})] ${h.content}`;
   });
 
+  return [
+    '[Chat history begins]',
+    ...historyLines,
+    '',
+    '[Chat history ends]',
+    '[Current message]',
+    base,
+  ].join('\n');
+}
+
+/** 用已渲染好的历史行拼最终 agentBody（自建缓冲路径：不要求 @） */
+function wrapWithHistory(base: string, historyLines: string[]): string {
+  if (historyLines.length === 0) return base;
   return [
     '[Chat history begins]',
     ...historyLines,

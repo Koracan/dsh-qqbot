@@ -65,7 +65,7 @@ describe('createProfileWriter（config-editor 路径）', () => {
     const { ctx, edits } = createCtx({ withEditor: true });
     const writer = createProfileWriter(ctx, createLogger());
 
-    expect(await writer.saveCredentials({ appId: 'a', appSecret: 'b' })).toBe(true);
+    expect(await writer.saveCredentials({ appId: 'a', appSecret: 'b' })).toEqual({ ok: true });
     const next = edits[0]?.change({ preset: 'qqbot' }, {});
     expect(next).toEqual({ preset: 'qqbot', appId: 'a', appSecret: 'b' });
   });

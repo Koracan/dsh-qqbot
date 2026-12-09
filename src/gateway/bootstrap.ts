@@ -17,7 +17,7 @@ import { resolveReplyTarget, sendResolvedMarkdown, sendWithPassiveFallback } fro
 import { ProactiveQuota } from '../transport/proactive-quota.ts';
 import type { ToolsRegistryLike } from '../transport/tool-presenter.ts';
 import type { QQBotSender } from '../transport/outbound-buffer.ts';
-import { QuestionChannel } from '../features/question-channel.ts';
+import { QuestionChannel, type QuestionChannelHost } from '../features/question-channel.ts';
 import { ApprovalChannel, type ApprovalChannelContext } from '../features/approval-channel.ts';
 import { createReplyPolicy } from '../features/reply-policy.ts';
 import { conversationKey } from '../features/conversation-buffer.ts';
@@ -200,7 +200,8 @@ export async function bootstrapGateway(
   // ── 问答通道（ask_user_question → QQ 文本 + 按钮） ──
   const questionChannel = new QuestionChannel(manager, sender, config, logger, turnTracker);
   manager.questionChannel = questionChannel;
-  questionChannel.install(ctx);
+  // QuestionChannelHost 是只取 ctx.on 的结构化投影；真实 ctx 在这里按同一形状传入
+  questionChannel.install(ctx as unknown as QuestionChannelHost);
 
   // ── 审批通道（approval/request → QQ 两按钮审批） ──
   const approvalChannel = new ApprovalChannel(manager, sender, config, logger, turnTracker);

@@ -11,6 +11,7 @@ import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { handleInbound } from './inbound.ts';
 import { createReplyPolicy } from '../features/reply-policy.ts';
 import { createValueScorer } from '../features/value-scorer.ts';
+import { MERGED_MESSAGES_KEY } from './merged-messages.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import type { SessionManager, SessionRecord } from '../session/index.ts';
 import type { Logger } from '../types.ts';
