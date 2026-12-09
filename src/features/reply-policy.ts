@@ -91,6 +91,7 @@ export function createReplyPolicy(config: ImQQBotConfig, logger: Logger): ReplyP
   const scorer = createValueScorer({
     threshold: config.scorer.threshold,
     minConfidence: config.scorer.minConfidence,
+    botNames: config.scorer.botNames,
     ...(config.scorer.modelDir ? { modelDir: config.scorer.modelDir } : {}),
     ...(config.scorer.samplesFile ? { samplesFile: config.scorer.samplesFile } : {}),
     maxEmbedChars: config.scorer.maxEmbedChars,

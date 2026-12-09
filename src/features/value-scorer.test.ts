@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
+  containsBotName,
   createValueScorer,
   lexicalScore,
+  NAMED_FLOOR,
   stripMentions,
   OTHER_MENTION_PENALTY,
 } from './value-scorer.ts';
@@ -137,5 +139,48 @@ describe('createValueScorer', () => {
     const strict = createValueScorer({ enabled: false, threshold: 0.99 });
     const result = await strict.score({ text: '帮我查下明天的天气' });
     expect(result?.worth).toBe(false);
+  });
+});
+
+describe('containsBotName', () => {
+  it('命中任一叫法即算被点名', () => {
+    expect(containsBotName('小鲸鱼今天好安静', ['小鲸鱼'])).toBe(true);
+    expect(containsBotName('今天没提到谁', ['小鲸鱼', '大肥鱼'])).toBe(false);
+  });
+
+  it('大小写不敏感，空白叫法忽略', () => {
+    expect(containsBotName('DS 在吗', ['ds'])).toBe(true);
+    expect(containsBotName('随便说说', ['', '   '])).toBe(false);
+  });
+
+  it('空清单恒 false', () => {
+    expect(containsBotName('小鲸鱼', [])).toBe(false);
+  });
+});
+
+describe('createValueScorer: botNames', () => {
+  it('不打 @ 只喊名字 → 视为被点名，分数至少 NAMED_FLOOR', async () => {
+    const named = createValueScorer({ enabled: false, threshold: 0.5, botNames: ['小鲸鱼'] });
+
+    const result = await named.score({ text: '小鲸鱼今天好安静' });
+
+    expect(result?.score).toBeGreaterThanOrEqual(NAMED_FLOOR);
+    expect(result?.worth).toBe(true);
+  });
+
+  it('同一句话没喊名字 → 不达标', async () => {
+    const plain = createValueScorer({ enabled: false, threshold: 0.5 });
+
+    const result = await plain.score({ text: '小鲸鱼今天好安静' });
+
+    expect(result?.worth).toBe(false);
+  });
+
+  it('真正的 @ 仍然拉满到 1（强于喊名字）', async () => {
+    const named = createValueScorer({ enabled: false, threshold: 0.5, botNames: ['小鲸鱼'] });
+
+    const result = await named.score({ text: '随便', mentioned: true });
+
+    expect(result?.score).toBe(1);
   });
 });

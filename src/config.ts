@@ -91,6 +91,8 @@ export interface ScorerConfig {
   samplesFile: string;
   /** 嵌入前截断长度 */
   maxEmbedChars: number;
+  /** 机器人自己的叫法（群友不打 @、只喊名字时也算被点名） */
+  botNames: string[];
 }
 
 /** 日志落盘配置（dsh web 宿主控制台不可回溯，日志同时写文件） */
@@ -273,6 +275,8 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     modelDir: Schema.string().default('').description('bge 模型目录（留空走默认目录）'),
     samplesFile: Schema.string().default('').description('用户样例文件（留空使用内置样例）'),
     maxEmbedChars: Schema.number().default(500).description('嵌入前截断长度'),
+    botNames: Schema.array(Schema.string()).default([])
+      .description('机器人自己的叫法（如 小鲸鱼、大肥鱼）；群友不打 @ 只喊名字时也算被点名'),
   }).default({
     enabled: true,
     threshold: 0.5,
@@ -280,6 +284,7 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     modelDir: '',
     samplesFile: '',
     maxEmbedChars: 500,
+    botNames: [],
   }).description('本地打分器配置（replyMode=scored 时生效）'),
   logging: Schema.object({
     file: Schema.string().default('').description('日志文件路径（留空 = {DSH_HOME}/logs/im-qqbot.log）'),
