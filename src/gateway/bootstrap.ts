@@ -27,6 +27,10 @@ import type { ImQQBotConfig } from '../config.ts';
 import type { ChatScope, Logger } from '../types.ts';
 import { AccountAccessService } from '../runtime/account-service.ts';
 import { registerAccountRoutes } from '../runtime/account-routes.ts';
+import { createConfigRpcHandler } from '../runtime/config-routes.ts';
+import { createModelOptionsProvider } from '../runtime/model-options.ts';
+import { registerPluginRpc } from '../rpc-carrier.ts';
+import { CONFIG_RPC_ENDPOINT } from '../shared/rpc-protocol.ts';
 import { describeCommands } from '../commands/index.ts';
 import type { QQBotServiceImpl } from '../service/qqbot-service.ts';
 import type { MediaSenderLike } from '../media/send-media.ts';
@@ -72,6 +76,18 @@ export async function bootstrapGateway(
 
   manager.accountAccess = new AccountAccessService(config, logger);
   registerAccountRoutes(ctx, manager.accountAccess, () => describeCommands({manager, config, logger}));
+
+  // ── 配置端点（config.get/set + 命令清单 + 模型候选）──
+  // 命令清单需要 manager，所以由这里注册（setup/index.ts 的注释即此约定）。
+  // 未绑定态的预读端点由 ensureCredentials 注册（boundAppId 为 null）；
+  // 已绑定 fiber 必须自己再注册一次，否则设置页会因端点缺失收到 404，
+  // 显示「插件未启用或当前版本不支持端内配置」。
+  registerPluginRpc(ctx, CONFIG_RPC_ENDPOINT, createConfigRpcHandler(logger, {
+    currentConfig: () => config as unknown as Record<string, unknown>,
+    boundAppId: () => config.appId,
+    commands: () => describeCommands({ manager, config, logger }),
+    modelOptions: createModelOptionsProvider(ctx, logger),
+  }));
   // ── 回合归属：入站登记 + 回合跟踪，出站/提问/审批/发文件共享同一投递目标解析 ──
   const qqInputs = new QqInputRegistry({ ttlMs: inputOriginTtlMs(config.processingTimeoutMs) });
   const turnTracker = createTurnTracker(manager, config, logger, qqInputs);
