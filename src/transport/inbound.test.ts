@@ -45,6 +45,8 @@ function createCtx(options: {
   wasMentioned?: boolean;
   history?: Array<{ senderId: string; content: string; timestamp: number; messageId: string }>;
   senderName?: string;
+  /** 本条消息自带的附件（只有附件的消息用来验打分门控） */
+  attachments?: Array<{ content_type: string; filename: string; size: number; url: string }>;
   /** 并发合并批次（state 上的清单） */
   merged?: Array<{
     senderId: string;
@@ -65,7 +67,7 @@ function createCtx(options: {
       timestamp: new Date().toISOString(),
       rawEventType: isGroup ? 'GROUP_MESSAGE_CREATE' : 'C2C_MESSAGE_CREATE',
       ...(isGroup ? { groupOpenid: 'group1' } : {}),
-      attachments: [],
+      attachments: options.attachments ?? [],
     },
     state: {
       mention: { wasMentioned: options.wasMentioned ?? false },
@@ -309,5 +311,62 @@ describe('handleInbound —— 并发合并批次', () => {
     const entries = policy.buffer.peek('group:group1');
     expect(entries[0]).toMatchObject({ senderId: 'AAAA1111BBBB2222', senderName: '花宇睿' });
     expect(entries[1]).toMatchObject({ senderId: 'CCCC3333DDDD4444', senderName: 'Sayaki' });
+  });
+});
+
+/**
+ * 只有附件的消息（群里发张图）不该把 agent 叫起来。
+ *
+ * scorer.score 对空正文返回 undefined，那不是「打分器不可用」而是「没正文
+ * 可打分」；早期实现把 undefined 当成未知放行，结果每张图片都会触发回复。
+ * 但真 @ 了机器人的图片仍然是明确在叫它，必须放行。
+ */
+describe('handleInbound —— 只有附件的消息', () => {
+  const logger = createLogger();
+  const image = [{ content_type: 'image/png', filename: 'a.png', size: 10, url: 'https://example.invalid/a.png' }];
+
+  it('仅图片、没 @ → 不唤醒 agent，但缓冲里留下附件记号', async () => {
+    const config = createConfig({ replyMode: 'scored' });
+    const policy = createReplyPolicy(config, logger);
+    policy.scorer = createValueScorer({ enabled: false, threshold: 0.8 });
+
+    const { manager, bodies } = createManager();
+    await handleInbound(
+      createCtx({ scope: 'group', content: '', attachments: image }),
+      manager, config, logger, policy,
+    );
+
+    expect(bodies).toEqual([]);
+    expect(policy.buffer.size('group:group1')).toBe(1);
+    expect(policy.buffer.peek('group:group1')[0]?.content).toBe('[图片]');
+  });
+
+  it('仅图片但 @ 了机器人 → 照常唤醒', async () => {
+    const config = createConfig({ replyMode: 'scored' });
+    const policy = createReplyPolicy(config, logger);
+    policy.scorer = createValueScorer({ enabled: false, threshold: 0.8 });
+
+    const { manager, bodies } = createManager();
+    await handleInbound(
+      createCtx({ scope: 'group', content: '', attachments: image, wasMentioned: true }),
+      manager, config, logger, policy,
+    );
+
+    expect(bodies).toHaveLength(1);
+    expect(policy.buffer.size('group:group1')).toBe(0);
+  });
+
+  it('私聊发图 → 不经打分，直接回（打分只作用于群聊）', async () => {
+    const config = createConfig({ replyMode: 'scored' });
+    const policy = createReplyPolicy(config, logger);
+    policy.scorer = createValueScorer({ enabled: false, threshold: 0.8 });
+
+    const { manager, bodies } = createManager();
+    await handleInbound(
+      createCtx({ scope: 'c2c', content: '', attachments: image }),
+      manager, config, logger, policy,
+    );
+
+    expect(bodies).toHaveLength(1);
   });
 });
