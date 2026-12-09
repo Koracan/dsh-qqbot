@@ -27,7 +27,9 @@ import { attachmentProcessor } from '../middleware/attachment.ts';
 import { faceTagResolver } from '../middleware/face-tags.ts';
 import { questionAnswer } from '../middleware/question-answer.ts';
 import { createMessageHandlingMiddleware } from '../middleware/message-handling.ts';
+import { mentionDirectory } from '../middleware/mention-directory.ts';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.ts';
+import { getMemberDirectory } from '../features/member-directory.ts';
 import { messageSenderName } from '../shared/message-sender-name.ts';
 
 export function setupMiddlewares(
@@ -109,6 +111,11 @@ export function setupMiddlewares(
       return historyGroupKey(config.appId, gid);
     },
   }));
+
+  // 5.5 成员目录登记 — 必须早于 @ 门控。mention 模式下没 @bot 的群消息会在第 6 道
+  //     ctx.stop() 掉，晚一步目录就只认识「@ 过机器人的人」，模型也就没法 @ 其他群友。
+  //     放在访问控制之后：被拦掉的人不该成为可 @ 对象。
+  bot.use(mentionDirectory({ directory: getMemberDirectory(), logger, debug: config.debug }));
 
   // 6. 群聊 @bot 门控
   bot.use(mention);
