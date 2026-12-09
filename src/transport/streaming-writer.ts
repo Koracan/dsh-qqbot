@@ -11,6 +11,7 @@
  */
 import type { Logger, ReplyTarget } from '../types.ts';
 import type { QQBotSender, StreamSessionLike } from './outbound-buffer.ts';
+import { stripMentionTags } from './mentions.ts';
 
 export interface StreamingWriterDeps {
   bot: QQBotSender;
@@ -148,7 +149,9 @@ export class StreamingWriter {
     }
 
     try {
-      await this.session.update(this.fullText);
+      // 收尾正文不是 @ 通道：<at:...> 只在 qqbot_send_message 里渲染成平台标记。
+      // 流式 update 的中间态更不能露标记 —— 半截标签会被用户原样看见。
+      await this.session.update(stripMentionTags(this.fullText));
       this.sentChunkCount++;
     } catch (err) {
       // update 失败：不标记 failed（session 已打开，finish 会 complete 关闭）

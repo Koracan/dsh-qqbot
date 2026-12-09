@@ -54,6 +54,16 @@ describe('OutboundBuffer', () => {
     expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, 'hello');
   });
 
+  it('静态降级路径剥掉 <at:...>：收尾正文不是 @ 通道，标记不能漏到群里', async () => {
+    const bot = createBot();
+    const buffer = new OutboundBuffer(c2cTarget, bot, 4500, createLogger(), false);
+
+    buffer.append('<at:张三> 你好');
+    await buffer.flush();
+
+    expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, '你好');
+  });
+
   it('流式开启但 openStream 失败 → 降级静态 sendMarkdown', async () => {
     const bot = createBot(() => {
       throw new Error('open failed');

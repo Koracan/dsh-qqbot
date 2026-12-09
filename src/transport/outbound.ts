@@ -9,6 +9,7 @@ import type { ImQQBotConfig } from '../config.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
 import { ARCHIVED_SESSION_NOTICE } from '../shared/session-notice.ts';
 import { chunkMarkdownText } from './chunker.ts';
+import { stripMentionTags } from './mentions.ts';
 import { OutboundBuffer, type QQBotSender } from './outbound-buffer.ts';
 import { formatToolResult, type ToolsRegistryLike, type ToolResultData } from './tool-presenter.ts';
 import type { DeliverablesDelivererLike } from './deliverables.ts';
@@ -340,7 +341,9 @@ class OutboundRouter {
 
   /** 统一发送：切分 + 逐 chunk 发送 + 错误记录 */
   private async send(target: ReplyTarget, text: string, tag: string): Promise<void> {
-    const chunks = chunkMarkdownText(text, this.config.textChunkLimit);
+    // 出站正文（收尾回复 / 错误提示 / 工具结果回显）一律不带 @ 标记：
+    // mention 只在 qqbot_send_message 里解析，这里剥掉避免 <at:...> 漏到群里。
+    const chunks = chunkMarkdownText(stripMentionTags(text), this.config.textChunkLimit);
     for (const chunk of chunks) {
       try {
         await this.bot.sendMarkdown(target, chunk);

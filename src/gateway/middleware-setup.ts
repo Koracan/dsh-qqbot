@@ -25,6 +25,7 @@ import type { Logger } from '../types.ts';
 import { buildCommandList } from '../commands/index.ts';
 import { attachmentProcessor } from '../middleware/attachment.ts';
 import { faceTagResolver } from '../middleware/face-tags.ts';
+import { inboundMentionText } from '../middleware/inbound-mentions.ts';
 import { questionAnswer } from '../middleware/question-answer.ts';
 import { createMessageHandlingMiddleware } from '../middleware/message-handling.ts';
 import { mentionDirectory } from '../middleware/mention-directory.ts';
@@ -98,6 +99,11 @@ export function setupMiddlewares(
   //    标签就会以原始 <faceType=...> 形态留在历史里（且清洗器会把它写成
   //    「未知表情」占位符）。
   bot.use(faceTagResolver({ logger, debug: config.debug }));
+
+  // 4.5 入站 @ 标记 → @昵称。必须早于 historyBuffer（第 5 道）：历史在消息到达时就
+  //     记下正文，晚了模型翻历史看到的还是一串裸 member_openid。机器人自己的标记
+  //     原样保留，留给 @ 门控与 contentSanitizer（见 middleware/inbound-mentions.ts）。
+  bot.use(inboundMentionText({ selfId: config.appId }));
 
   // 5. 群历史缓冲 — 放在门控之前，确保所有消息（含未 @bot）都计入上下文
   //    store 走共享单例（getHistoryStore），groupKey 带 appId 前缀，供回复后清空

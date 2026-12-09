@@ -20,6 +20,8 @@ export type SendFailureKind =
   | 'proactive_quota'
   /** 平台频控 */
   | 'rate_limited'
+  /** @ 目标无效（不在本群 / 无 @全体权限 / 标记格式被拒） */
+  | 'mention_invalid'
   /** 其它 */
   | 'unknown';
 
@@ -47,6 +49,16 @@ function mentionsProactive(text: string): boolean {
 }
 
 /**
+ * 判断是否是「@ 目标 / @ 权限」相关的失败。
+ *
+ * 平台文案没统一，这里只认明确的 @ 字样：at_user / qqbot-at / @用户 / @全体。
+ * 不能宽到「无权限」——主动消息额度用尽也是「无权限」，那一类有单独的降级路径。
+ */
+function mentionsAtTarget(text: string): boolean {
+  return /at_user|at-user|qqbot-at|@用户|@全体|提及/.test(text);
+}
+
+/**
  * 分类一次发送失败。
  *
  * @param err - 捕获到的错误
@@ -61,6 +73,16 @@ export function classifySendError(err: unknown): SendFailure {
       kind: 'rate_limited',
       summary: '平台频控（消息发送超频）',
       hint: '刚发过消息，稍等几秒再发；连续多次发送容易触发。',
+    };
+  }
+
+  // @ 目标无效：换人/去掉 @ 才有意义，重试同样的内容一定再失败
+  if (mentionsAtTarget(text)) {
+    return {
+      kind: 'mention_invalid',
+      summary: '@ 没能投递（被 @ 的人不在本群，或没有 @全体成员 的权限）',
+      hint: '改成本群成员（qqbot_members 可查可用名单）、去掉 <at:all>（需群管理员且每天 1 次），'
+        + '或直接去掉 @ 再发。原地重试不会成功。',
     };
   }
 
@@ -99,6 +121,8 @@ export function classifySendError(err: unknown): SendFailure {
  */
 export function modelFacingHint(failure: SendFailure): string {
   switch (failure.kind) {
+    case 'mention_invalid':
+      return '消息未送达（@ 目标无效）。不要原样重试：换成本群成员、去掉 @全体，或去掉 @ 后再发一次。';
     case 'proactive_quota':
       return '消息未送达（被动回复窗口已过，且本月主动消息额度已用完）。不要再尝试发送，直接结束本轮处理。';
     case 'passive_expired':

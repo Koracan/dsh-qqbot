@@ -8,6 +8,7 @@ import {
   parseInboundMentions,
   renderMention,
   renderMentions,
+  selfMentionIds,
   stripMentionTags,
 } from './mentions.ts';
 
@@ -189,6 +190,34 @@ describe('parseInboundMentions', () => {
   it('顺手兼容被转发/回显回来的平台标记', () => {
     const result = parseInboundMentions(`<qqbot-at-user id="${A}" /> 你好`, [{ openid: A, name: '张三' }]);
     expect(result.text).toBe('@张三 你好');
+  });
+
+  it('keepIds 指定的 id 原样保留（机器人自己，留给 @ 门控与清洗器）', () => {
+    const result = parseInboundMentions(
+      `<@!${A}> 你好 <@${B}>`,
+      [{ openid: B, name: '李四' }],
+      { keepIds: [A] },
+    );
+    expect(result.text).toBe(`<@!${A}> 你好 @李四`);
+    // 保留的标记不进 ats（它不是「被 @ 的人」，是机器人自己）
+    expect(result.ats).toEqual([{ openid: B, name: '李四' }]);
+  });
+});
+
+describe('selfMentionIds', () => {
+  it('只取 is_you 条目的 id，三种字段都收且去重', () => {
+    expect(selfMentionIds([
+      { member_openid: A, is_you: true },
+      { user_openid: B, is_you: true },
+      { member_openid: A, is_you: true },
+      { member_openid: B },
+    ])).toEqual([A, B]);
+  });
+
+  it('坏数据返回空数组', () => {
+    expect(selfMentionIds(undefined)).toEqual([]);
+    expect(selfMentionIds('x')).toEqual([]);
+    expect(selfMentionIds([null, { is_you: true }])).toEqual([]);
   });
 });
 

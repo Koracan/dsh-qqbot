@@ -203,19 +203,47 @@ export function normalizeInboundMentions(raw: unknown): InboundMention[] {
 }
 
 /**
+ * 平台 mentions[] 里「@ 的是机器人自己」的 id 清单（group/c2c 的 id 字段都收）。
+ *
+ * 用途：入站正文改写时把这些标记原样保留（见 parseInboundMentions 的 keepIds）。
+ */
+export function selfMentionIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const ids: string[] = [];
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const data = entry as Record<string, unknown>;
+    if (data.is_you !== true) continue;
+    for (const key of ['member_openid', 'user_openid', 'id'] as const) {
+      const value = cleanText(data[key], 128);
+      if (value !== undefined) ids.push(value);
+    }
+  }
+  return [...new Set(ids)];
+}
+
+/**
  * 入站正文里的 @ 标记 → 可读文本。
  *
  * 全量模式（GROUP_MESSAGE_CREATE）下，正文里的 @ 会被平台替换成
  * `<@member_openid>`、@全体 替换成 `<@all>`；mention 模式（GROUP_AT_MESSAGE_CREATE）
  * 已由平台去掉 @机器人 的前缀，但 @别人 仍以同样形态留在正文里。原样进上下文会让
  * 模型看到一串裸 id，所以这里换成 `@昵称`；顺便把「被 @ 的人」回传，供成员目录登记。
+ *
+ * @param options.keepIds - 原样保留的 id（机器人自己）。@ 门控可能靠正文标记判断
+ *   「有没有 @ 我」，在门控之前把标记换掉会让机器人漏答；这些标记留给下游清洗器。
  */
 export function parseInboundMentions(
   content: string,
   mentions: readonly InboundMention[] = [],
+  options: { keepIds?: readonly string[] } = {},
 ): { text: string; ats: InboundMention[] } {
   const ats: InboundMention[] = [];
   if (!hasMentionMarkup(content)) return { text: content, ats };
+
+  const keep = new Set(
+    (options.keepIds ?? []).map((id) => id.trim().toLowerCase()).filter((id) => id.length > 0),
+  );
 
   const byId = new Map<string, InboundMention>();
   for (const mention of mentions) {
@@ -232,7 +260,9 @@ export function parseInboundMentions(
     ats.push(mention);
   };
 
-  const renderId = (id: string): string => {
+  const renderTag = (tag: string, id: string): string => {
+    // 机器人自己的 @：原样留着，别动 @ 门控的判据
+    if (keep.has(id.toLowerCase())) return tag;
     if (id.toLowerCase() === 'all') {
       remember({ all: true });
       return MENTION_ALL_LABEL;
@@ -250,10 +280,10 @@ export function parseInboundMentions(
   const text = content.split('\n').map((line) => {
     if (!hasMentionMarkup(line)) return line;
     const replaced = line
-      .replace(new RegExp(LEGACY_TAG_SOURCE, 'g'), (tag) => renderId(tag.slice(2, -1).replace(/^!/, '')))
+      .replace(new RegExp(LEGACY_TAG_SOURCE, 'g'), (tag) => renderTag(tag, tag.slice(2, -1).replace(/^!/, '')))
       .replace(new RegExp(REAL_TAG_SOURCE, 'gi'), (tag) => {
         const id = /id\s*=\s*"([^"]*)"/i.exec(tag)?.[1];
-        return id === undefined || id.trim().length === 0 ? '' : renderId(id.trim());
+        return id === undefined || id.trim().length === 0 ? '' : renderTag(tag, id.trim());
       });
     return replaced.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+$/, '');
   }).join('\n');

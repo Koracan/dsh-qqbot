@@ -41,6 +41,19 @@ describe('StreamingWriter', () => {
     expect(session.update).toHaveBeenCalledWith('hello');
   });
 
+  it('流式 update 剥掉 <at:...> 占位符（收尾正文不是 @ 通道，半截标签更不能露）', async () => {
+    const session = createSession();
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('<at:张三> 你好');
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(session.update).toHaveBeenCalledWith('你好');
+    // 累积文本保留原样：降级静态发送时同样会剥（见 outbound-buffer 的测试）
+    expect(writer.text).toBe('<at:张三> 你好');
+  });
+
   it('同 tick 内多次 append 只触发一次 update', async () => {
     const session = createSession();
     const bot = createBot(() => session);
