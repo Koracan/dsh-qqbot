@@ -8,7 +8,8 @@
  * `text` 支持数组：一次调用按顺序发出多条消息，省掉「每条消息一轮工具调用」的开销。
  */
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
-import { resolveToolTarget, type QQBotService } from '../service/qqbot-service.ts';
+import { MentionError } from '../features/mention-targets.ts';
+import { resolveSendTarget, type QQBotService } from '../service/qqbot-service.ts';
 
 /** 工具名（qqbot 前缀避免与其他通道的同名工具冲突） */
 export const SEND_MESSAGE_TOOL_NAME = 'qqbot_send_message';
@@ -18,6 +19,14 @@ const DESCRIPTION =
   + 'talking to). Your final answer is not delivered to the chat on its own, so call this tool '
   + 'whenever the user should see a reply. Put every message of one reply in the `text` array so a '
   + 'single call sends them all. '
+  + 'In a group you can @ people by writing a placeholder inside the message text: <at:sender> '
+  + 'mentions whoever just messaged you, <at:NAME> mentions a group member by nickname (or by the '
+  + '8-character short id shown after their name in the chat history), and <at:all> mentions '
+  + 'everyone (only when enabled; the bot must be a group admin and it works at most once per '
+  + 'group per day). Only people who have spoken in the group or were mentioned there can be '
+  + 'resolved - call qqbot_members if you are unsure who is available. An unresolvable name makes '
+  + 'the whole call fail with the list of available names: fix it and retry. Never write raw '
+  + 'markup such as <@id> or <qqbot-at-user .../>. '
   + 'Set `target` only when the messages belong to a different chat than the current one.';
 
 /** qqbot_send_message 的合法参数（单个字符串等价于只含一条消息的数组） */
@@ -47,22 +56,24 @@ export function createSendMessageTool(service: QQBotService): Record<string, unk
       required: ['text'],
       additionalProperties: false,
     },
-    output: {
-      schema: {
-        type: 'object',
-        properties: {
-          target: { type: 'string' },
-          count: { type: 'integer' },
-          length: { type: 'integer' },
+        output: {
+          schema: {
+            type: 'object',
+            properties: {
+              target: { type: 'string' },
+              count: { type: 'integer' },
+              length: { type: 'integer' },
+              mentions: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['target', 'count', 'length'],
+            additionalProperties: false,
+          },
+          render: (_args: unknown, value: unknown): ContentBlock[] => {
+            const v = value as { target: string; count: number; length: number; mentions?: string[] };
+            const mentionText = v.mentions !== undefined && v.mentions.length > 0 ? `｜@ ${v.mentions.join('、')}` : '';
+            return [{ type: 'text', text: `已发送 ${v.count} 条消息（共 ${v.length} 字） → ${v.target}${mentionText}` }];
+          },
         },
-        required: ['target', 'count', 'length'],
-        additionalProperties: false,
-      },
-      render: (_args: unknown, value: unknown): ContentBlock[] => {
-        const v = value as { target: string; count: number; length: number };
-        return [{ type: 'text', text: `已发送 ${v.count} 条消息（共 ${v.length} 字） → ${v.target}` }];
-      },
-    },
     async execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }): Promise<Record<string, unknown>> {
       const { text, target } = args as SendMessageArgs;
       // 只接受数组。模型常把多条消息折叠成一条字符串（甚至 JSON.stringify 成
@@ -88,12 +99,28 @@ export function createSendMessageTool(service: QQBotService): Record<string, unk
         }
       }
 
-      const replyTarget = resolveToolTarget(service, exec.agent, target);
+      // 目标 + 「是不是当前会话」：<at:sender> 只在发往当前会话时成立
+      const { target: replyTarget, sameSession } = resolveSendTarget(service, exec.agent, target);
+      const senderId = sameSession ? service.resolveSenderId(exec.agent) : undefined;
+      const mentionOptions = { ...(senderId !== undefined ? { senderId } : {}), sameSession };
+
+      // 先把这一批消息里的 @ 全解析一遍：有一条写错就整批不发（不留半截状态）
+      try {
+        service.validateMentions(replyTarget, messages, mentionOptions);
+      } catch (error) {
+        if (error instanceof MentionError) throw new Error(`qqbot_send_message: ${error.message}`);
+        throw error;
+      }
+
       let length = 0;
+      const mentions = new Set<string>();
       for (const [index, message] of messages.entries()) {
         try {
-          await service.sendMessage(replyTarget, message);
+          const sent = await service.sendMessage(replyTarget, message, mentionOptions);
+          for (const label of sent.mentions) mentions.add(label);
         } catch (error) {
+          // @ 解析失败发生在发送之前：一条都没发出去，把面向模型的纠错提示原样带上
+          if (error instanceof MentionError) throw new Error(`qqbot_send_message: ${error.message}`);
           const detail = error instanceof Error ? error.message : String(error);
           const progress = index === 0 ? 'none delivered' : `${index}/${messages.length} delivered`;
           throw new Error(
@@ -108,6 +135,7 @@ export function createSendMessageTool(service: QQBotService): Record<string, unk
         target: `${replyTarget.scope}:${replyTarget.targetId}`,
         count: messages.length,
         length,
+        mentions: [...mentions],
       };
     },
   };

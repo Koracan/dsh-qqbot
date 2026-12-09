@@ -180,8 +180,29 @@ describe('MemberDirectory 有界性', () => {
 });
 
 describe('getMemberDirectory', () => {
+describe('get（按 openid 取单个成员）', () => {
+  it('命中时返回副本，大小写不敏感', () => {
+    const directory = createDirectory();
+    directory.record('group', 'g1', [{ openid: A, name: '张三' }]);
+
+    expect(directory.get('group', 'g1', A)).toMatchObject({ openid: A, name: '张三' });
+    expect(directory.get('group', 'g1', A.toLowerCase())).toMatchObject({ openid: A });
+    // 返回副本：外部改动不能污染目录
+    const member = directory.get('group', 'g1', A);
+    if (member !== undefined) member.name = '篡改';
+    expect(directory.get('group', 'g1', A)?.name).toBe('张三');
+  });
+
+  it('没登记过的会话 / 空 openid 返回 undefined', () => {
+    const directory = createDirectory();
+    expect(directory.get('group', 'g1', A)).toBeUndefined();
+    directory.record('group', 'g1', [{ openid: A, name: '张三' }]);
+    expect(directory.get('group', 'g2', A)).toBeUndefined();
+    expect(directory.get('group', 'g1', '   ')).toBeUndefined();
+  });
+});
+
   it('是同一个共享实例（登记与解析必须落在同一份目录上）', () => {
     expect(getMemberDirectory()).toBe(getMemberDirectory());
   });
 });
-

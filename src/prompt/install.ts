@@ -10,9 +10,11 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-agent';
 import type { QQScope } from './scope.ts';
 import { RULES_SECTION_NAME, RULES_ORDER, RULES_TEXT } from './rules.ts';
+import { MENTION_ORDER, MENTION_SECTION_NAME, mentionPrompt } from './mention.ts';
 import { PERSONA_SECTION_NAME, PERSONA_ORDER, selectPersonaText } from './persona.ts';
 import { EXTRA_SECTION_NAME, EXTRA_ORDER, selectExtraPrompt } from './extra.ts';
 import { TURN_META_CONTEXT_NAME, TURN_META_ORDER } from './turn-meta.ts';
+import type { MentionConfig } from '../config.ts';
 
 /** Frozen facts from the exact QQ input claimed for the current native turn. */
 export interface QQTurnContext {
@@ -29,6 +31,8 @@ export interface QQPromptEntry {
   extraPrompts(): { group?: string; direct?: string };
   /** Read only the current turn's verified input; queued and previous turns return nothing. */
   turnContext?(): QQTurnContext | undefined;
+  /** 生效的 @ 提及配置（每次组装现读；缺省视为关闭，不注入这一段） */
+  mentionPolicy?(): MentionConfig;
 }
 
 /** 已安装的 QQ prompt 注册项。 */
@@ -43,6 +47,15 @@ export function installQQPrompt(agentCtx: Context, entry: QQPromptEntry): QQProm
 
   const disposers: Array<() => void> = [];
   disposers.push(service.section({ name: RULES_SECTION_NAME, order: RULES_ORDER, text: RULES_TEXT }));
+  // @ 能力：群聊里有才有意义，关掉时 text 返回空串，宿主会丢弃空 section
+  disposers.push(service.section({
+    name: MENTION_SECTION_NAME,
+    order: MENTION_ORDER,
+    text: () => {
+      const policy = entry.mentionPolicy?.();
+      return policy === undefined ? '' : mentionPrompt(entry.scope, policy);
+    },
+  }));
   disposers.push(service.section({ name: PERSONA_SECTION_NAME, order: PERSONA_ORDER, text: () => selectPersonaText(entry.personaCard(), entry.scope) }));
   disposers.push(service.section({ name: EXTRA_SECTION_NAME, order: EXTRA_ORDER, text: () => selectExtraPrompt(entry.extraPrompts(), entry.scope) }));
   // The Host claims its inbox before assembly, but appends user/message only after

@@ -96,7 +96,12 @@ function isIdPrefix(value: string): boolean {
 
 /** 成员的展示名；没有名字用短 id 兜底 */
 export function memberLabel(member: MentionMember): string {
-  return member.name ?? member.openid.slice(0, SHORT_ID_LEN);
+  return member.name ?? shortMemberId(member.openid);
+}
+
+/** 短标识：openid 前 8 位（与 transport/sender.ts 的发送者标签同一口径） */
+export function shortMemberId(openid: string): string {
+  return openid.slice(0, SHORT_ID_LEN);
 }
 
 /**
@@ -104,7 +109,7 @@ export function memberLabel(member: MentionMember): string {
  * 当引用（前缀匹配接受它），带上省略号只会被一起抄进去。
  */
 export function formatCandidate(member: MentionMember): string {
-  const shortId = member.openid.slice(0, SHORT_ID_LEN);
+  const shortId = shortMemberId(member.openid);
   return member.name === undefined ? shortId : `${member.name}(${shortId})`;
 }
 
@@ -238,6 +243,16 @@ export class MemberDirectory {
     return this.scopes.get(directoryKey(scope, targetId))?.size ?? 0;
   }
 
+  /** 按 openid 取单个成员（<at:sender> 解析发送者昵称用） */
+  public get(scope: ChatScope, targetId: string, openid: string): MentionMember | undefined {
+    const wanted = cleanText(openid, 128);
+    if (wanted === undefined) return undefined;
+    const bucket = this.scopes.get(directoryKey(scope, targetId));
+    if (bucket === undefined) return undefined;
+    const member = bucket.get(wanted) ?? [...bucket.values()].find((entry) => entry.openid.toLowerCase() === wanted.toLowerCase());
+    return member === undefined ? undefined : { ...member };
+  }
+
   /** 丢掉某个会话（换群 / 解绑账号时用） */
   public forget(scope: ChatScope, targetId: string): void {
     this.scopes.delete(directoryKey(scope, targetId));
@@ -260,4 +275,3 @@ export function getMemberDirectory(): MemberDirectory {
   if (shared === undefined) shared = new MemberDirectory();
   return shared;
 }
-

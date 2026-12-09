@@ -14,15 +14,53 @@
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { InlineKeyboard } from '@tencent-connect/qqbot-nodejs';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
-import type { ImQQBotConfig } from '../config.ts';
-import type { Logger, ReplyTarget } from '../types.ts';
+import { resolveMentionConfig, type ImQQBotConfig } from '../config.ts';
+import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { chunkMarkdownText } from '../transport/chunker.ts';
+import { MENTION_ALL_PER_DAY, MentionAllQuota } from '../transport/mention-quota.ts';
+import { extractMentionRefs, normalizeOutboundText, renderMentions, type ResolvedMention } from '../transport/mentions.ts';
+import { getMemberDirectory, shortMemberId, type MemberDirectory } from '../features/member-directory.ts';
+import { MentionError, foldMentionRef, resolveMentionTarget } from '../features/mention-targets.ts';
 /** 富媒体发送结果（file_uuid + 可选消息 id） */
 export interface QQBotSendResult {
   fileUuid: string;
   messageId?: string;
+}
+
+/** sendMessage 的附加选项 */
+export interface SendMessageOptions {
+  /** 附带的内联按钮 */
+  keyboard?: InlineKeyboard;
+  /** 本轮发送者 openid（群里是 member_openid）；<at:sender> 用它 */
+  senderId?: string;
+  /** target 是否就是当前会话：false 时没有「本轮发送者」，<at:sender> 不可用 */
+  sameSession?: boolean;
+}
+
+/** 文本发送结果 */
+export interface QQBotTextSendResult {
+  /** 实际发出的条数（超长正文会被切分） */
+  chunks: number;
+  /** 本次 @ 了谁（给人看的标签；没有 @ 时为空） */
+  mentions: string[];
+}
+
+/** 可被 @ 的成员（完整 openid 不出插件：模型只拿短标识与昵称） */
+export interface QQBotMentionable {
+  /** 短标识（openid 前 8 位） */
+  id: string;
+  name?: string;
+  role?: string;
+  isBot?: boolean;
+}
+
+/** 当前会话的可 @ 成员清单 */
+export interface QQBotMentionables {
+  scope: ChatScope;
+  targetId: string;
+  members: QQBotMentionable[];
 }
 
 /** 视觉描述结果 */
@@ -73,14 +111,30 @@ export interface QQBotService {
   readonly config: ImQQBotConfig;
   /** 网关是否已就绪（发送通道可用） */
   readonly ready: boolean;
-  /** 发送一条文本消息 */
-  sendMessage(target: ReplyTarget, content: string, opts?: { keyboard?: InlineKeyboard }): Promise<void>;
+  /**
+   * 发送一条文本消息。
+   *
+   * 正文里的 `<at:...>` 占位符会就地解析成本场景可用的平台 @ 标记；解析不出来
+   * （未知成员 / 重名 / @全体未开启 / 当日额度用尽）时抛 MentionError，一条都不发。
+   */
+  sendMessage(target: ReplyTarget, content: string, opts?: SendMessageOptions): Promise<QQBotTextSendResult>;
+  /**
+   * 只校验正文里的 @ 是否可解析（不发送）。
+   *
+   * 一次调用要发多条消息时先整体校验：一条写错就整批不发，避免「前几条已发出、
+   * 后面 @ 错」的半截状态。解析失败抛 MentionError。
+   */
+  validateMentions(target: ReplyTarget, contents: readonly string[], opts?: SendMessageOptions): void;
   /** 发送媒体文件（按扩展名自动分发 image/video/voice/file） */
   sendMedia(target: ReplyTarget, source: { localPath: string }, opts?: { fileName?: string }): Promise<QQBotSendResult>;
   /** 视觉描述：读图 → 调视觉模型 → 返回文本 */
   describeImage(image: string, prompt: string | undefined, signal: AbortSignal): Promise<QQBotImageDescription>;
   /** 由 agent 实例定位当前会话的回复目标 */
   resolveTarget(agent: unknown): ReplyTarget | undefined;
+  /** 由 agent 实例定位当前回合的发送者 openid（群里是 member_openid）；非 QQ 会话返回 undefined */
+  resolveSenderId(agent: unknown): string | undefined;
+  /** 当前会话里可 @ 的人（只有说过话或被 @ 过的人会被记住）；非 QQ 会话返回 undefined */
+  mentionables(agent: unknown): QQBotMentionables | undefined;
 }
 
 /** 解析显式 target（"c2c:openid" / "group:openid"），非法返回 undefined */
@@ -96,6 +150,9 @@ export function parseReplyTarget(input: string): ReplyTarget | undefined {
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp']);
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.avi', '.mkv', '.webm']);
 const VOICE_EXTS = new Set(['.mp3', '.wav', '.ogg', '.aac', '.silk', '.amr']);
+
+/** mentionables 最多回多少条（群成员可能很多，够模型挑就行） */
+const MENTIONABLE_LIST_LIMIT = 100;
 
 /** 网关就绪后注入的运行时依赖 */
 export interface QQBotRuntime {
@@ -120,9 +177,19 @@ export interface QQBotRuntime {
 export class QQBotServiceImpl implements QQBotService {
   private runtime: QQBotRuntime | undefined;
   private currentConfig: ImQQBotConfig;
+  /** 成员目录（入站登记中间件与这里必须用同一份） */
+  private readonly directory: MemberDirectory;
+  /** @全体成员 的每日额度账本 */
+  private readonly mentionAllQuota: MentionAllQuota;
 
-  public constructor(config: ImQQBotConfig, private readonly logger: Logger) {
+  public constructor(
+    config: ImQQBotConfig,
+    private readonly logger: Logger,
+    deps: { directory?: MemberDirectory; mentionAllQuota?: MentionAllQuota } = {},
+  ) {
     this.currentConfig = config;
+    this.directory = deps.directory ?? getMemberDirectory();
+    this.mentionAllQuota = deps.mentionAllQuota ?? new MentionAllQuota();
   }
 
   /** 当前生效配置（凭据到位后会被整体替换） */
@@ -144,11 +211,109 @@ export class QQBotServiceImpl implements QQBotService {
     return this.runtime !== undefined;
   }
 
-  public async sendMessage(target: ReplyTarget, content: string, opts?: { keyboard?: InlineKeyboard }): Promise<void> {
+  public async sendMessage(
+    target: ReplyTarget,
+    content: string,
+    opts: SendMessageOptions = {},
+  ): Promise<QQBotTextSendResult> {
     const runtime = this.requireRuntime('sendMessage');
-    const chunks = chunkMarkdownText(content, this.config.textChunkLimit);
+    // 先解析全部 @、再发：@ 写错时不能留下「前两条已发出」的半截状态
+    const plan = this.planMentions(target, content, opts);
+    const chunks = chunkMarkdownText(plan.text, this.config.textChunkLimit);
+    const sendOptions = opts.keyboard === undefined ? undefined : { keyboard: opts.keyboard };
     for (const chunk of chunks) {
-      await runtime.textSender.sendMarkdown(target, chunk, opts);
+      await runtime.textSender.sendMarkdown(target, chunk, sendOptions);
+    }
+    // 发出去才算用掉当天额度（失败不该扣，否则一次网络抖动就废掉当天的机会）
+    if (plan.usesAll) this.mentionAllQuota.record(target.scope, target.targetId);
+    return { chunks: chunks.length, mentions: plan.labels };
+  }
+
+  public validateMentions(
+    target: ReplyTarget,
+    contents: readonly string[],
+    opts: SendMessageOptions = {},
+  ): void {
+    // 不 requireRuntime：校验只碰本地目录与配置，网关没起来也能给出同样的纠错
+    for (const content of contents) this.resolveMentionRefs(target, content, opts);
+  }
+
+  /**
+   * 正文预处理：拒绝手写的裸标记 → 解析 `<at:...>` → 渲染成平台标记。
+   *
+   * 任何一步失败都抛 MentionError（面向模型的纠错文案），调用方据此中止发送。
+   */
+  private planMentions(
+    target: ReplyTarget,
+    content: string,
+    opts: SendMessageOptions,
+  ): { text: string; labels: string[]; usesAll: boolean } {
+    const prepared = this.resolveMentionRefs(target, content, opts);
+    if (prepared.resolved.size === 0) return { text: prepared.text, labels: [], usesAll: false };
+    const rendered = renderMentions(prepared.text, (ref) => {
+      const found = prepared.resolved.get(foldMentionRef(ref));
+      if (found === undefined) throw new MentionError(`<at:${ref}> 没有解析结果（内部错误）`);
+      return found;
+    });
+    return { text: rendered, labels: prepared.labels, usesAll: prepared.usesAll };
+  }
+
+  /** 清洗裸标记 + 解析全部 `<at:...>`（不渲染），供发送与「只校验」两条路径共用 */
+  private resolveMentionRefs(
+    target: ReplyTarget,
+    content: string,
+    opts: SendMessageOptions,
+  ): { text: string; resolved: Map<string, ResolvedMention>; labels: string[]; usesAll: boolean } {
+    const { text, rejected } = normalizeOutboundText(content);
+    if (rejected.length > 0) {
+      throw new MentionError(
+        '不要手写 @ 标记：旧协议 <@id> 与 <qqbot-at-user .../> 在群里不会解析成 @（id 也跨群无效），'
+        + `已拦下 ${rejected.slice(0, 3).join(' ')}；改用 <at:sender> / <at:昵称> / <at:all>`,
+      );
+    }
+
+    const refs = extractMentionRefs(text);
+    if (refs.length === 0) return { text, resolved: new Map(), labels: [], usesAll: false };
+
+    const mention = resolveMentionConfig(this.config);
+    if (!mention.enabled) {
+      throw new MentionError('@ 功能已关闭（mention.enabled=false）：去掉正文里的 <at:...> 再发');
+    }
+
+    // <at:sender> 只在发往当前会话时成立：显式 target 到别的会话时没有「本轮发送者」
+    const senderId = opts.sameSession === true ? opts.senderId : undefined;
+    const resolved = new Map<string, ResolvedMention>();
+    const labels: string[] = [];
+    let usesAll = false;
+    for (const ref of refs) {
+      const parsed = resolveMentionTarget(ref, {
+        directory: this.directory,
+        scope: target.scope,
+        targetId: target.targetId,
+        senderId,
+        allowOthers: mention.allowOthers,
+        allowEveryone: mention.allowEveryone,
+      });
+      if (parsed.mention.kind === 'all') {
+        this.assertAllMentionAllowed(target);
+        usesAll = true;
+      }
+      resolved.set(foldMentionRef(ref), parsed.mention);
+      labels.push(parsed.label);
+    }
+    return { text, resolved, labels, usesAll };
+  }
+
+  /** @全体成员 的本地额度检查（平台：每群每天 1 次，超额请求必然失败） */
+  private assertAllMentionAllowed(target: ReplyTarget): void {
+    if (target.scope !== 'group') {
+      throw new MentionError('私聊里没有「全体成员」，把这个 @ 去掉');
+    }
+    if (!this.mentionAllQuota.allowed(target.scope, target.targetId)) {
+      throw new MentionError(
+        `今天已经在这个群里 @过全体 了（平台限制：每群每天 ${MENTION_ALL_PER_DAY} 次）；`
+        + '改成 @ 具体的人，或明天再来',
+      );
     }
   }
 
@@ -203,6 +368,34 @@ export class QQBotServiceImpl implements QQBotService {
     return this.runtime?.manager.findByAgent(agent as DshAgent)?.replyTarget;
   }
 
+  public resolveSenderId(agent: unknown): string | undefined {
+    return this.sessionOf(agent)?.senderId;
+  }
+
+  public mentionables(agent: unknown): QQBotMentionables | undefined {
+    const session = this.sessionOf(agent);
+    if (session === undefined) return undefined;
+    const members = this.directory.list(session.scope, session.peerId, MENTIONABLE_LIST_LIMIT).map((member) => ({
+      id: shortMemberId(member.openid),
+      ...(member.name !== undefined ? { name: member.name } : {}),
+      ...(member.role !== undefined ? { role: member.role } : {}),
+      ...(member.isBot === true ? { isBot: true } : {}),
+    }));
+    return { scope: session.scope, targetId: session.peerId, members };
+  }
+
+  /** 由 agent 定位会话记录（scope / peerId / senderId）；非 QQ 会话或记录不完整返回 undefined */
+  private sessionOf(agent: unknown): { scope: ChatScope; peerId: string; senderId: string } | undefined {
+    if (agent === undefined || agent === null) return undefined;
+    const record = this.runtime?.manager.findByAgent(agent as DshAgent);
+    if (record === undefined || record === null) return undefined;
+    const { scope, peerId, senderId } = record;
+    if (scope !== 'group' && scope !== 'c2c') return undefined;
+    if (typeof peerId !== 'string' || peerId.length === 0) return undefined;
+    if (typeof senderId !== 'string' || senderId.length === 0) return undefined;
+    return { scope, peerId, senderId };
+  }
+
   private requireRuntime(operation: string): QQBotRuntime {
     if (this.runtime === undefined) {
       this.logger.warn(`im-qqbot: ${operation} 调用时网关尚未就绪`);
@@ -222,18 +415,41 @@ export function resolveToolTarget(
   agent: unknown,
   explicit?: string,
 ): ReplyTarget {
+  return resolveSendTarget(service, agent, explicit).target;
+}
+
+/** 解析结果：目标 + 是否就是当前会话（决定 <at:sender> 是否可用） */
+export interface ResolvedSendTarget {
+  target: ReplyTarget;
+  sameSession: boolean;
+}
+
+/**
+ * 解析发送目标并标出「是不是当前会话」。
+ *
+ * 显式 target 指向别的会话时 sameSession=false：那边没有「本轮发送者」，
+ * `<at:sender>` 与「本轮被 @ 的人」都无从谈起。
+ */
+export function resolveSendTarget(
+  service: QQBotService,
+  agent: unknown,
+  explicit?: string,
+): ResolvedSendTarget {
+  const current = service.resolveTarget(agent);
   if (explicit !== undefined && explicit !== '') {
     const parsed = parseReplyTarget(explicit);
     if (parsed === undefined) {
       throw new Error(`target 格式错误，需要 c2c:openid 或 group:openid，收到: ${explicit}`);
     }
-    return parsed;
+    const sameSession = current !== undefined
+      && current.scope === parsed.scope
+      && current.targetId === parsed.targetId;
+    return { target: parsed, sameSession };
   }
-  const target = service.resolveTarget(agent);
-  if (target === undefined) {
+  if (current === undefined) {
     throw new Error('无法确定发送目标，请显式传 target 参数');
   }
-  return target;
+  return { target: current, sameSession: true };
 }
 
 /** 路径白名单：默认只允许 media 目录 + agent cwd，可开关 + 扩展白名单 */

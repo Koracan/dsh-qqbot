@@ -56,6 +56,21 @@ export interface SendFileConfig {
 }
 
 /**
+ * @ 提及配置（决定 qqbot_send_message 里 `<at:...>` 的能力边界）。
+ *
+ * 平台侧的限制同样生效：群里 @用户 只对 markdown 消息有效（本插件全部走 sendMarkdown）；
+ * @全体成员 需要机器人是群管理员，且每群每天只能发 1 次。
+ */
+export interface MentionConfig {
+  /** 是否允许模型在消息里 @ 人（关掉后正文里的 <at:...> 一律拒收，不静默丢弃） */
+  enabled: boolean;
+  /** 是否允许 @ 本轮发送者以外的人（关掉 = 只能 <at:sender>） */
+  allowOthers: boolean;
+  /** 是否允许 @全体成员（群里需机器人为管理员；本插件另按每群每天 1 次设账） */
+  allowEveryone: boolean;
+}
+
+/**
  * 会话忙时新消息的处理方式（定义与枚举单一来源见 shared/message-handling-mode.ts）。
  */
 export type { MessageHandlingMode } from './shared/message-handling-mode.ts';
@@ -119,6 +134,18 @@ export function resolveReplyMode(config: { replyMode?: ReplyMode; requireMention
   return config.requireMention === false ? 'all' : 'mention';
 }
 
+/** @ 提及能力的缺省值（schema 之外的兜底：测试里常有只写部分字段的配置对象） */
+export const DEFAULT_MENTION_CONFIG: MentionConfig = {
+  enabled: true,
+  allowOthers: true,
+  allowEveryone: false,
+};
+
+/** 读取生效的 @ 提及配置 */
+export function resolveMentionConfig(config: { mention?: MentionConfig }): MentionConfig {
+  return config.mention ?? DEFAULT_MENTION_CONFIG;
+}
+
 /** 主动推送策略（定时任务等服务回合始终主动推送） */
 export interface ProactiveDeliveryConfig {
   externalTurns: ExternalTurnDelivery;
@@ -146,6 +173,8 @@ export interface ImQQBotConfig {
    * false = 只有模型显式调用 qqbot_send_message 才对外发言。
    */
   autoReply: boolean;
+  /** @ 提及能力边界（qqbot_send_message 的 <at:...>） */
+  mention: MentionConfig;
   /** 群聊额外 system prompt */
   groupPrompt?: string;
   /** 私聊额外 system prompt */
@@ -206,6 +235,15 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     .description('回复粒度：mention=只回@机器人的消息，all=回所有消息，scored=本地打分器决定值不值得接话'),
   autoReply: Schema.boolean().default(true)
     .description('是否把 agent 的收尾 message 自动发到聊天（false=只有显式调用 qqbot_send_message 才发言）'),
+  mention: Schema.object({
+    enabled: Schema.boolean().default(true).description('是否允许模型在消息里 @ 人（<at:...>）'),
+    allowOthers: Schema.boolean().default(true).description('是否允许 @ 本轮发送者以外的人'),
+    allowEveryone: Schema.boolean().default(false).description('是否允许 @全体成员（需机器人为群管理员，每群每天 1 次）'),
+  }).default({
+    enabled: true,
+    allowOthers: true,
+    allowEveryone: false,
+  }).description('@ 提及配置'),
   groupPrompt: Schema.string().description('群聊额外system prompt'),
   directPrompt: Schema.string().description('私聊额外system prompt'),
   textChunkLimit: Schema.number().default(4500).description('单条消息最大字符数'),

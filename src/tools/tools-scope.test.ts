@@ -15,6 +15,7 @@ import { createScope, scopeOf } from '@deepseek-ai/dsh-scope';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import * as toolsPlugin from './index.ts';
 import { QQBotServiceImpl } from '../service/qqbot-service.ts';
+import { MemberDirectory } from '../features/member-directory.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import type { SessionManager } from '../session/index.ts';
 import type { ReplyTarget } from '../types.ts';
@@ -25,8 +26,15 @@ interface SentMessage {
   content: string;
 }
 
+/** 测试用的「本轮发送者」openid（群里是 member_openid） */
+const SENDER = '7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D';
+
 /** 最小可用的 qqbot 服务（工具只用到它的能力形状）；failAt 指定第几次发送抛错 */
-function createFakeService(sent?: SentMessage[], failAt?: number): QQBotServiceImpl {
+function createFakeService(
+  sent?: SentMessage[],
+  failAt?: number,
+  directory: MemberDirectory = new MemberDirectory(),
+): QQBotServiceImpl {
   let calls = 0;
   const service = new QQBotServiceImpl(
     {
@@ -39,6 +47,7 @@ function createFakeService(sent?: SentMessage[], failAt?: number): QQBotServiceI
       sendFile: { restrictPaths: true, extraRoots: [] },
     } as unknown as ImQQBotConfig,
     { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    { directory },
   );
   service.attach({
     textSender: {
@@ -56,7 +65,12 @@ function createFakeService(sent?: SentMessage[], failAt?: number): QQBotServiceI
     },
     manager: {
       findByAgent: (agent: unknown) => (agent === 'agent-1'
-        ? { replyTarget: { scope: 'group', targetId: 'group-1', msgId: 'msg-1' } }
+        ? {
+          replyTarget: { scope: 'group', targetId: 'group-1', msgId: 'msg-1' },
+          scope: 'group',
+          peerId: 'group-1',
+          senderId: SENDER,
+        }
         : undefined),
     } as unknown as SessionManager,
   });
@@ -84,6 +98,7 @@ describe('tools 子入口的 scope 隔离', () => {
 
     // preset 视角：三个工具都在（describe_image 因 vision 未启用而不注册）
     expect(tools.schemas(presetKey).map((s) => s.name).sort()).toEqual([
+      'qqbot_members',
       'qqbot_send_file',
       'qqbot_send_message',
     ]);
@@ -121,7 +136,7 @@ describe('tools 子入口的 scope 隔离', () => {
       { signal: new AbortController().signal, agent: 'agent-1' },
     );
 
-    expect(result).toEqual({ target: 'group:group-1', count: 1, length: 2 });
+    expect(result).toEqual({ target: 'group:group-1', count: 1, length: 2, mentions: [] });
     expect(sent).toHaveLength(1);
     expect(sent[0]?.content).toBe('你好');
     expect(sent[0]?.target.targetId).toBe('group-1');
@@ -151,7 +166,7 @@ describe('tools 子入口的 scope 隔离', () => {
     );
 
     expect(sent.map((message) => message.content)).toEqual(['第一段', '第二段']);
-    expect(result).toEqual({ target: 'group:group-1', count: 2, length: 6 });
+    expect(result).toEqual({ target: 'group:group-1', count: 2, length: 6, mentions: [] });
   });
 
   it('拒绝裸字符串（包括 JSON 编码的数组），一条都不发', async () => {
@@ -210,3 +225,65 @@ describe('tools 子入口的 scope 隔离', () => {
     expect(sent.map((message) => message.content)).toEqual(['第一条']);
   });
 });
+
+  it('<at:sender> 经工具解析成本轮发送者的平台标记', async () => {
+    const { root, tools } = createHost();
+    const sent: SentMessage[] = [];
+    const directory = new MemberDirectory();
+    directory.record('group', 'group-1', [{ openid: SENDER, name: '张三' }]);
+    root.provide('qqbot', createFakeService(sent, undefined, directory));
+
+    const scope = createScope(root, {});
+    const presetKey = scopeOf(scope.ctx);
+    await scope.ctx.plugin(toolsPlugin);
+
+    const definition = tools.get('qqbot_send_message', presetKey);
+    const result = await definition?.execute(
+      { text: ['<at:sender> 收到'] },
+      { signal: new AbortController().signal, agent: 'agent-1' },
+    );
+
+    expect(sent.map((message) => message.content)).toEqual([`<qqbot-at-user id="${SENDER}" /> 收到`]);
+    expect(result).toMatchObject({ mentions: ['张三'] });
+  });
+
+  it('@ 名字写错时一条都不发，报错带上可选的人', async () => {
+    const { root, tools } = createHost();
+    const sent: SentMessage[] = [];
+    const directory = new MemberDirectory();
+    directory.record('group', 'group-1', [{ openid: SENDER, name: '张三' }]);
+    root.provide('qqbot', createFakeService(sent, undefined, directory));
+
+    const scope = createScope(root, {});
+    const presetKey = scopeOf(scope.ctx);
+    await scope.ctx.plugin(toolsPlugin);
+
+    const definition = tools.get('qqbot_send_message', presetKey);
+    await expect(definition?.execute(
+      { text: ['第一条', '<at:不存在> 第二条'] },
+      { signal: new AbortController().signal, agent: 'agent-1' },
+    )).rejects.toThrow(/可以 @ 的人：/);
+    // 第二条解析失败 → 第一条也不发（不留半截状态）
+    expect(sent).toHaveLength(0);
+  });
+
+  it('qqbot_members 列出可 @ 的人，只给短标识', async () => {
+    const { root, tools } = createHost();
+    const directory = new MemberDirectory();
+    directory.record('group', 'group-1', [{ openid: SENDER, name: '张三', role: 'admin' }]);
+    root.provide('qqbot', createFakeService(undefined, undefined, directory));
+
+    const scope = createScope(root, {});
+    const presetKey = scopeOf(scope.ctx);
+    await scope.ctx.plugin(toolsPlugin);
+
+    const definition = tools.get('qqbot_members', presetKey);
+    const result = await definition?.execute({}, { signal: new AbortController().signal, agent: 'agent-1' });
+
+    expect(result).toEqual({
+      target: 'group:group-1',
+      count: 1,
+      members: [{ id: SENDER.slice(0, 8), name: '张三', role: 'admin' }],
+    });
+    expect(JSON.stringify(result)).not.toContain(SENDER);
+  });

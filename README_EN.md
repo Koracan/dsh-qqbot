@@ -171,6 +171,21 @@ Turns triggered by QQ inbound always reply passively; service turns (e.g. schedu
 | `sendFile.restrictPaths` | boolean | `true` | Enable path allowlist (media + cwd + extraRoots only) |
 | `sendFile.extraRoots` | string[] | `[]` | Extra allowed root directories |
 
+### Mentions (mention)
+
+The model can @ people through `qqbot_send_message`: write `<at:sender>` (whoever just messaged
+you), `<at:NAME>` / `<at:SHORTID>` (members who have spoken in this group or were mentioned
+there), or `<at:all>` (everyone). Full openids never enter the context - the plugin resolves
+names against its per-chat member directory. An unresolvable name fails the call and lists the
+available names. The directory is a by-product of inbound messages (memory only, rebuilt after a
+restart); `qqbot_members` lists it.
+
+| Config | Type | Default | Description |
+|--------|------|---------|-------------|
+| `mention.enabled` | boolean | `true` | Allow the model to @-mention people |
+| `mention.allowOthers` | boolean | `true` | Allow mentioning people other than the current sender |
+| `mention.allowEveryone` | boolean | `false` | Allow `@everyone` (bot must be a group admin; once per group per day) |
+
 ## Built-in Commands
 
 | Command | Description |

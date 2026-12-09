@@ -21,7 +21,7 @@ import { createHostAdapter, type HostAdapter } from '../host/adapter.ts';
 import { mkdirSync } from 'node:fs';
 import { resolveAgentCwd } from '../shared/dirs.ts';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
-import type { ImQQBotConfig } from '../config.ts';
+import { resolveMentionConfig, type ImQQBotConfig } from '../config.ts';
 import { ModelResolver } from '../model/model-resolver.ts';
 import type { ModelRoute, ModelEntry } from '../model/types.ts';
 import { IdleEvictor } from './idle-evictor.ts';
@@ -211,6 +211,7 @@ export class SessionManager {
         scope,
         personaCard: () => '',
         extraPrompts: () => ({ group: this.config.groupPrompt, direct: this.config.directPrompt }),
+        mentionPolicy: () => resolveMentionConfig(this.config),
       }));
     } catch (err) {
       this.logger.warn(`qq prompt install failed (session keeps working without it): ${errorText(err)}`);

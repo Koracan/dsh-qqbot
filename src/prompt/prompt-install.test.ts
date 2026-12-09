@@ -29,10 +29,10 @@ function entry(o: Partial<QQPromptEntry> = {}): QQPromptEntry {
 }
 
 describe('installQQPrompt (DSH section/context 注册)', () => {
-  it('registers 3 sections + 2 contexts; dispose clears', () => {
+  it('registers 4 sections + 2 contexts; dispose clears', () => {
     const sp = fakeSystemPrompt();
     const h = installQQPrompt(sp.ctx, entry());
-    expect([...sp.sections.keys()].sort()).toEqual(['qqbot:extra', 'qqbot:persona', 'qqbot:rules']);
+    expect([...sp.sections.keys()].sort()).toEqual(['qqbot:extra', 'qqbot:mention', 'qqbot:persona', 'qqbot:rules']);
     expect([...sp.contexts.keys()]).toEqual(['qqbot:turn-meta', 'qqbot:background']);
     h.dispose();
     expect(sp.sections.size).toBe(0); expect(sp.contexts.size).toBe(0);
@@ -52,7 +52,9 @@ describe('installQQPrompt (DSH section/context 注册)', () => {
     const sp = fakeSystemPrompt();
     installQQPrompt(sp.ctx, entry({ personaCard: () => '', extraPrompts: () => ({}) }));
     expect(sp.renderSections()).toContain('QQ');
-    expect([...sp.sections.keys()].sort()).toEqual(['qqbot:extra', 'qqbot:persona', 'qqbot:rules']);
+    // 没给 mentionPolicy → 视为未启用，@ 段落不出现（但 section 仍注册，便于热更新）
+    expect(sp.renderSections()).not.toContain('<at:sender>');
+    expect([...sp.sections.keys()].sort()).toEqual(['qqbot:extra', 'qqbot:mention', 'qqbot:persona', 'qqbot:rules']);
   });
   it('lazily reads persona/extra so edits apply without reinstall', () => {
     const sp = fakeSystemPrompt(); let extra = 'OLDEX'; let persona = '# X' + NL + 'OLDPER';
@@ -61,6 +63,15 @@ describe('installQQPrompt (DSH section/context 注册)', () => {
     extra = 'NEWEX'; persona = '# X' + NL + 'NEWPER';
     const t = sp.renderSections();
     expect(t).toContain('NEWEX'); expect(t).toContain('NEWPER'); expect(t).not.toContain('OLDEX'); expect(t).not.toContain('OLDPER');
+  });
+  it('@ 段落跟随 mentionPolicy 热更新：群聊开启才注入，关掉即消失', () => {
+    const sp = fakeSystemPrompt();
+    let mention = { enabled: true, allowOthers: true, allowEveryone: false };
+    installQQPrompt(sp.ctx, entry({ mentionPolicy: () => mention }));
+
+    expect(sp.renderSections()).toContain('<at:sender>');
+    mention = { enabled: false, allowOthers: true, allowEveryone: false };
+    expect(sp.renderSections()).not.toContain('<at:sender>');
   });
   it.each(['group', 'c2c'] as const)('injects the complete current %s prompt after a live edit and keeps the other scope out', scope => {
     const sp = fakeSystemPrompt();

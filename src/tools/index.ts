@@ -22,6 +22,7 @@ import type { QQBotService } from '../service/qqbot-service.ts';
 import { createSendMessageTool } from './send-message-tool.ts';
 import { createSendFileTool } from './send-file-tool.ts';
 import { createDescribeImageTool } from './describe-image-tool.ts';
+import { createMembersTool } from './members-tool.ts';
 
 // ── Cordis 插件元数据 ──
 export const name = 'im-qqbot-tools';
@@ -35,16 +36,20 @@ export interface QQBotToolsConfig {
   sendFile: boolean;
   /** 是否注册 qqbot_describe_image（还需主插件 vision.enabled） */
   describeImage: boolean;
+  /** 是否注册 qqbot_members（可 @ 成员清单） */
+  members: boolean;
 }
 
 export const Config: Schema<QQBotToolsConfig> = Schema.object({
   sendMessage: Schema.boolean().default(true).description('注册 qqbot_send_message 工具'),
   sendFile: Schema.boolean().default(true).description('注册 qqbot_send_file 工具'),
   describeImage: Schema.boolean().default(true).description('注册 qqbot_describe_image 工具（需 vision.enabled）'),
+  members: Schema.boolean().default(true).description('注册 qqbot_members 工具（列出可 @ 的成员）'),
 }).default({
   sendMessage: true,
   sendFile: true,
   describeImage: true,
+  members: true,
 }).description('QQ 通道工具集开关');
 
 /** tools 服务最小接口 */
@@ -91,6 +96,11 @@ export async function apply(ctx: Context, config: QQBotToolsConfig): Promise<voi
     } else {
       logger?.warn('im-qqbot-tools: vision 未启用，qqbot_describe_image 未注册');
     }
+  }
+
+  if (config.members) {
+    tools.register(createMembersTool(service));
+    registered.push('qqbot_members');
   }
 
   logger?.info(`im-qqbot-tools: 已在本 scope 注册工具 [${registered.join(', ')}]`);

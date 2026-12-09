@@ -171,6 +171,19 @@ QQ 入站触发的回合始终被动回复；定时任务等服务回合始终�
 | `sendFile.restrictPaths` | boolean | `true` | 是否启用路径白名单（仅 media + cwd + extraRoots） |
 | `sendFile.extraRoots` | string[] | `[]` | 额外允许访问的根目录 |
 
+### @ 提及（mention）
+
+模型可以用 `qqbot_send_message` 在消息里 @ 人：正文写 `<at:sender>`（本轮发送者）、
+`<at:昵称>` / `<at:短id>`（本群说过话或被 @ 过的人）、`<at:all>`（全体成员）。
+完整 openid 不进上下文，由插件在本群成员目录里换算；名字写错会报错并列出可选的人。
+成员目录是入站消息的副产品（不落盘，重启后重新积累），可用 `qqbot_members` 查询。
+
+| 配置 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `mention.enabled` | boolean | `true` | 是否允许模型在消息里 @ 人 |
+| `mention.allowOthers` | boolean | `true` | 是否允许 @ 本轮发送者以外的人 |
+| `mention.allowEveryone` | boolean | `false` | 是否允许 @全体成员（需机器人为群管理员，每群每天 1 次） |
+
 ## 内置命令
 
 | 命令 | 说明 |

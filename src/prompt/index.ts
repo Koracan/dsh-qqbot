@@ -13,5 +13,6 @@ export * from './scope.ts';
 export * from './persona.ts';
 export * from './extra.ts';
 export * from './turn-meta.ts';
+export * from './mention.ts';
 export { assembleUserBlocks } from './user-blocks.ts';
 export { installQQPrompt, type QQPromptEntry, type QQPromptHandle, type QQTurnContext } from './install.ts';
