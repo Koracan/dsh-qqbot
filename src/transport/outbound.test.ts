@@ -668,3 +668,52 @@ describe('OutboundRouter: turn/end blocked（归档门禁）', () => {
     expect(bot.sendMarkdown).not.toHaveBeenCalledWith(c2cTarget, expect.stringContaining('已归档'));
   });
 });
+
+/**
+ * autoReply=false：agent 的收尾文本不自动外发，模型必须显式调用
+ * qqbot_send_message 才会对外发言（配置说明见 cordis.patch.yml）。
+ */
+describe('OutboundRouter: autoReply', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const desc = (text: string) => ({
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text }] } },
+  });
+
+  it('autoReply=false：收尾消息不外发', async () => {
+    const { outbound, bot, session } = setup({ config: createConfig({ autoReply: false }) });
+
+    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, desc('收尾这句话不该发出去'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(bot.sendMarkdown).not.toHaveBeenCalled();
+    expect(session.update).not.toHaveBeenCalled();
+  });
+
+  it('autoReply=false：流式帧也不投递', async () => {
+    const { outbound, bot, session } = setup({ config: createConfig({ autoReply: false }) });
+
+    outbound.routeStreamFrame('sess-qq', start('a1'));
+    outbound.routeStreamFrame('sess-qq', delta('a1', 'draft'));
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(bot.openStream).not.toHaveBeenCalled();
+    expect(session.update).not.toHaveBeenCalled();
+  });
+
+  it('autoReply 缺省（视作 true）：收尾消息照常外发', async () => {
+    const { outbound, bot } = setup();
+
+    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, desc('final reply'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, 'final reply');
+  });
+});
